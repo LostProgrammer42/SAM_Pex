@@ -6,7 +6,6 @@
 #include "Quad_Trees.cpp"
 #include "Connectivity.cpp"
 #include "Merge.cpp"
-#include "RCNet.cpp"
 
 #include <chrono>
 #include <functional>
@@ -26,6 +25,7 @@ struct PairGeom {
     double extent = 0;  // sidewall: parallel run length;  overlap: overlap area (um^2)
     char axis = 'z';    // direction across which the two walls face each other: 'x', 'y' or 'z'
     double clearRun = 0;  // sidewall: parallel run left after slab blocking (== extent if nothing blocks)
+    vector<pair<double, double>> clear;  // sidewall: the unblocked sub-intervals [lo,hi] along the run (sum = clearRun)
 };
 
 struct PairRec {
@@ -108,6 +108,8 @@ inline Coupling pairCoupling(const Tech& t, const Segment& a, const Segment& b, 
 using NetPair = pair<int, int>;
 using CouplingMap = map<NetPair, Coupling>;
 
+#include "RCNet.cpp"  // needs PairRec and CouplingMap (the coupling pairs become capacitors between the resistor nodes)
+
 // Finds shapes on `layer` whose box overlaps r and calls cb(id) for each (duplicates are harmless).
 // The tree extractor answers this with a quad tree query, the brute-force one with a linear scan.
 using BlockerFinder = function<void(int layer, const Rect& r, const function<void(int)>& cb)>;
@@ -123,6 +125,7 @@ inline void applyShielding(const vector<Segment>& segs, const Segment& a, const 
     bool gapInX = (g.axis == 'x');
     double lo = gapInX ? g.y1 : g.x1, hi = gapInX ? g.y2 : g.x2;  // run interval along the facing walls
     Rect slab{g.x1, g.y1, g.x2, g.y2};
+    g.clear.clear();
     vector<pair<double, double>> iv;
     find(a.layer, slab, [&](int id) {
         if (id == a.id || id == b.id) return;
@@ -133,25 +136,31 @@ inline void applyShielding(const vector<Segment>& segs, const Segment& a, const 
         iv.push_back(gapInX ? make_pair(max(r.y1, lo), min(r.y2, hi)) : make_pair(max(r.x1, lo), min(r.x2, hi)));
         blockers.push_back(id);
     });
-    if (iv.empty()) return;
+    if (iv.empty()) {
+        g.clear.push_back({lo, hi});
+        return;
+    }
     sort(blockers.begin(), blockers.end());
     blockers.erase(unique(blockers.begin(), blockers.end()), blockers.end());
     sort(iv.begin(), iv.end());
-    double covered = 0, curLo = iv[0].first, curHi = iv[0].second;  // union of blocker footprints
-    for (size_t k = 1; k < iv.size(); ++k) {
-        if (iv[k].first > curHi) {
-            covered += curHi - curLo;
-            curLo = iv[k].first;
-            curHi = iv[k].second;
-        } else {
-            curHi = max(curHi, iv[k].second);
-        }
+    vector<pair<double, double>> merged;  // union of blocker footprints
+    for (auto& p : iv) {
+        if (!merged.empty() && p.first <= merged.back().second) merged.back().second = max(merged.back().second, p.second);
+        else merged.push_back(p);
     }
-    covered += curHi - curLo;
+    double covered = 0;
+    for (auto& p : merged) covered += p.second - p.first;
+    double cur = lo;  // the clear intervals are what is left of [lo,hi]
+    for (auto& p : merged) {
+        if (p.first > cur + GEOM_EPS) g.clear.push_back({cur, p.first});
+        cur = max(cur, p.second);
+    }
+    if (hi > cur + GEOM_EPS) g.clear.push_back({cur, hi});
     double clear = (hi - lo) - covered;
     if (clear <= GEOM_EPS) {
         c.side = 0;
         g.clearRun = 0;
+        g.clear.clear();
     } else {
         c.side *= clear / (hi - lo);  // C is proportional to the run length
         g.clearRun = clear;
@@ -312,6 +321,12 @@ bool writeSampex(const string& path, const Design& d, const Tech& t, const vecto
         fprintf(f, "%s{\"a\":%d,\"b\":%d,\"ohm\":%.9g,\"seg\":%d,\"via\":%d,\"x1\":%.6f,\"y1\":%.6f,\"x2\":%.6f,\"y2\":%.6f,\"len\":%.6f,\"width\":%.6f,\"layer\":%d}",
                 i ? "," : "", r.a, r.b, r.ohm, r.seg, r.via, r.x1, r.y1, r.x2, r.y2, r.len, r.width, r.layer);
     }
+    fprintf(f, "],\"caps\":[");
+    for (size_t i = 0; i < rc.caps.size(); ++i) {
+        const RCCap& cp = rc.caps[i];
+        fprintf(f, "%s{\"a\":%d,\"b\":%d,\"fF\":%.9g,\"pair\":%d,\"kind\":\"%s\"}", i ? "," : "", cp.a, cp.b, cp.fF,
+                cp.pair, cp.kind == 's' ? "side" : "overlap");
+    }
     fprintf(f, "]},\n\"trees\":[\n");
     for (size_t i = 0; i < trees.size(); ++i) {
         fprintf(f, "%s{\"layer\":%zu,\"nodes\":", i ? ",\n" : "", i);
@@ -336,6 +351,9 @@ bool writeSampex(const string& path, const Design& d, const Tech& t, const vecto
                 i ? ",\n" : "", r.a, r.b, side ? "side" : "overlap", r.c.total(), r.raw.total(), r.g.gap,
                 r.g.extent, r.g.clearRun, r.g.axis, r.g.x1, r.g.y1, r.g.z1, r.g.x2, r.g.y2, r.g.z2);
         for (size_t k = 0; k < r.blockers.size(); ++k) fprintf(f, "%s%d", k ? "," : "", r.blockers[k]);
+        fprintf(f, "],\"clear_iv\":[");  // unblocked stretches of the run, along the facing walls
+        for (size_t k = 0; k < r.g.clear.size(); ++k)
+            fprintf(f, "%s[%.6f,%.6f]", k ? "," : "", r.g.clear[k].first, r.g.clear[k].second);
         fprintf(f, "]}");
     }
     fprintf(f, "\n]\n}\n");
@@ -344,15 +362,16 @@ bool writeSampex(const string& path, const Design& d, const Tech& t, const vecto
 }
 
 // ---------------------------------------------------------------- main
-// usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off]
+// usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um]
 //   --model overrides COUPLING_MODEL from the tech file, handy for comparing the two on the same design.
 int main(int argc, char** argv) {
     vector<string> pos;
-    string modelOverride, mergeOverride;
+    string modelOverride, mergeOverride, minRunOverride;
     for (int i = 1; i < argc; ++i) {
         string a = argv[i];
         if (a.rfind("--model=", 0) == 0) modelOverride = a.substr(8);
         else if (a.rfind("--merge=", 0) == 0) mergeOverride = a.substr(8);
+        else if (a.rfind("--min-run=", 0) == 0) minRunOverride = a.substr(10);
         else if (a.rfind("--", 0) == 0) {
             fprintf(stderr, "error: unknown option '%s'\nusage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off]\n",
                     a.c_str());
@@ -373,6 +392,15 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (!checkCouplingModel(tech)) return 1;
+    }
+    if (!minRunOverride.empty()) {
+        char* endp = nullptr;
+        double v = strtod(minRunOverride.c_str(), &endp);
+        if (*endp != 0 || !(v >= 0)) {
+            fprintf(stderr, "error: --min-run must be a length in um >= 0, got '%s'\n", minRunOverride.c_str());
+            return 1;
+        }
+        tech.minRun = v;
     }
     if (!mergeOverride.empty()) {
         if (mergeOverride == "on") tech.mergeFragments = true;
@@ -433,11 +461,16 @@ int main(int argc, char** argv) {
     reportConnectivity(design, tech, conn);
     printf("  validation vs brute force: %s\n", sameConnectivity(conn, buildConnectivityBrute(design)) ? "PASS" : "FAIL");
 
-    RCNet rcnet = buildRC(design, tech, conn);
+    CouplingMap viaTree = extractWithTrees(tech, design.segs, trees, &pairRecs);
+    RCNet rcnet = buildRC(design, tech, conn, pairRecs);
     reportRC(design, tech, rcnet);
     printf("  graph check (one resistor component per piece): %s\n", checkRC(design, conn, rcnet) ? "PASS" : "FAIL");
-
-    CouplingMap viaTree = extractWithTrees(tech, design.segs, trees, &pairRecs);
+    {
+        double worst = 0;
+        bool okc = checkCaps(design, rcnet, viaTree, &worst);
+        printf("  cap check (caps in the network add up to the extracted coupling, per net pair): %s  (worst rel diff %.1e)\n",
+               okc ? "PASS" : "FAIL", worst);
+    }
     auto t1 = chrono::steady_clock::now();
     CouplingMap brute = extractBrute(tech, design.segs);
     auto t2 = chrono::steady_clock::now();

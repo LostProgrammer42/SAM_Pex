@@ -113,6 +113,7 @@ struct Tech {
     double fringe = 1.0;
     double halo = 1.0;
     bool mergeFragments = true;  // MERGE_FRAGMENTS ON|OFF: merge fragmented same-net wires after parsing
+    double minRun = 0;     // um; facing runs shorter than this get no cuts of their own (MIN_RUN); 0 = off
     double maxSegLen = 0;  // um; if > 0, wires are cut so no resistor is longer than this (MAX_SEG_LEN)
     bool useTable = false;    // COUPLING_MODEL TABLE: same-layer coupling comes from `curves`, not the formula
     string captableFile;      // CAPTABLE_FILE (path as written in tech.cfg)
@@ -252,6 +253,11 @@ inline bool loadTech(const string& path, Tech& t) {
             else if (v == "OFF") t.mergeFragments = false;
             else {
                 fprintf(stderr, "error: bad MERGE_FRAGMENTS line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "MIN_RUN") {
+            if (!(ss >> t.minRun) || !(t.minRun >= 0)) {
+                fprintf(stderr, "error: bad MIN_RUN line (expected a length in um, 0 = off): %s\n", line.c_str());
                 return false;
             }
         } else if (kw == "MAX_SEG_LEN") {

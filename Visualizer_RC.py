@@ -3,7 +3,8 @@
 position with the ohm value, vias as a boxed R, nodes as dots.
 
 Interactive window: tick/untick LAYERS and NETS on the left, plus display options (layout shapes,
-nodes, node ids, R values). Zoom / pan with the toolbar. Saves a picture only if a file name is given
+nodes, node ids, R values, coupling caps, C values). A coupling cap is shown when BOTH of its nets and BOTH
+of its node layers are ticked. Zoom / pan with the toolbar. Saves a picture only if a file name is given
 (the saved picture shows what is ticked at start-up, i.e. after --net / --layer).
 
 Usage: Visualizer_RC.py out.sampex [save_as.png|.pdf|.svg] [--net=NAME[,NAME]] [--layer=NAME[,NAME]]
@@ -77,6 +78,28 @@ for r in rc["res"]:
                 ha="center" if horiz else "left", va="bottom" if horiz else "center", color=col, zorder=21,
                 bbox=dict(fc="w", ec="none", alpha=0.75, pad=0.5)); add(t, net, lay, "val")
 
+# coupling caps: capacitor symbol (two plates) on the line between the two nodes, value next to it
+cap_items = []  # (artists_symbol, label, netA, netB, layerA, layerB)
+def fmtC(f): return f"{f:.3g} fF"
+for c in rc.get("caps", []):
+    na, nb = rc["nodes"][c["a"]], rc["nodes"][c["b"]]
+    x1, y1, x2, y2 = na["x"], na["y"], nb["x"], nb["y"]
+    L = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5 or 1e-9
+    ux, uy = (x2 - x1) / L, (y2 - y1) / L; nx, ny = -uy, ux
+    mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+    g = min(amp * 0.5, L * 0.12); pl = amp * 1.6
+    col = "#d62728" if c["kind"] == "overlap" else "#1f77b4"
+    ls = "-" if c["kind"] == "side" else "--"
+    parts = []
+    parts.append(ax.plot([x1, mx - ux * g], [y1, my - uy * g], ls, color=col, lw=0.9, zorder=12)[0])
+    parts.append(ax.plot([mx + ux * g, x2], [my + uy * g, y2], ls, color=col, lw=0.9, zorder=12)[0])
+    for sgn in (-1, 1):
+        px, py = mx + sgn * ux * g, my + sgn * uy * g
+        parts.append(ax.plot([px - nx * pl, px + nx * pl], [py - ny * pl, py + ny * pl], "-", color=col, lw=1.8, zorder=13)[0])
+    lab = ax.text(mx + nx * pl * 1.3, my + ny * pl * 1.3, fmtC(c["fF"]), fontsize=6.5, color=col, zorder=23,
+                  bbox=dict(fc="w", ec="none", alpha=0.75, pad=0.4))
+    cap_items.append((parts, lab, na["net"], nb["net"], layers[na["layer"]], layers[nb["layer"]]))
+
 for n in rc["nodes"]:
     lay = layers[n["layer"]]
     p, = ax.plot(n["x"], n["y"], "o", ms=4, color="k", zorder=15); add(p, n["net"], lay, "node")
@@ -95,19 +118,22 @@ for n in rc["nodes"]:
     node_artists[n["id"]] = [node_tags[i][0], node_tags[i + 1][0]]; i += 2
 
 ax.set_aspect("equal"); ax.autoscale_view()
-ax.set_title(f'{d["design"]}: {len(rc["nodes"])} nodes, {len(rc["res"])} resistors (R only)')
+ax.set_title(f'{d["design"]}: {len(rc["nodes"])} nodes, {len(rc["res"])} resistors, {len(rc.get("caps", []))} coupling caps')
 ax.set_xlabel("um"); ax.set_ylabel("um")
+ax.legend(handles=[plt.Line2D([], [], color="#1f77b4", lw=1.5, label="sidewall cap (same layer)"),
+                   plt.Line2D([], [], color="#d62728", lw=1.5, ls="--", label="overlap cap (adjacent layers)")],
+          fontsize=7, loc="lower right")
 
 # ---- widgets ----
 layer_names = layers + [VIA]
 a_l = fig.add_axes([0.01, 0.62, 0.16, 0.3]); a_l.set_title("Layers", fontsize=9, loc="left")
 a_n = fig.add_axes([0.01, 0.30, 0.16, 0.3]); a_n.set_title("Nets", fontsize=9, loc="left")
-a_o = fig.add_axes([0.01, 0.05, 0.16, 0.22]); a_o.set_title("Show", fontsize=9, loc="left")
+a_o = fig.add_axes([0.01, 0.02, 0.16, 0.26]); a_o.set_title("Show", fontsize=9, loc="left")
 for a in (a_l, a_n, a_o): a.set_frame_on(False)
 w_l = CheckButtons(a_l, layer_names, [l in init_layers for l in layer_names])
 w_n = CheckButtons(a_n, nets, [n in init_nets for n in nets])
-OPTS = ["layout shapes", "resistors", "R values", "nodes", "node ids"]
-w_o = CheckButtons(a_o, OPTS, [True, True, True, True, False])
+OPTS = ["layout shapes", "resistors", "R values", "coupling caps", "C values", "nodes", "node ids"]
+w_o = CheckButtons(a_o, OPTS, [True, True, True, True, True, True, False])
 for i, n in enumerate(nets):  # colour the net labels like their resistors
     w_n.labels[i].set_color(NCOL(i % 10)); w_n.labels[i].set_fontweight("bold")
 for w in (w_l, w_n, w_o):
@@ -121,6 +147,10 @@ def refresh(_=None):
     for art, net, lay, kind in tagged:
         if kind in ("node", "nid"): continue
         art.set_visible(ns[nets[net]] and ls[lay] and os_[kindopt[kind]])
+    for parts, lab, n1, n2, l1, l2 in cap_items:
+        both = ns[nets[n1]] and ns[nets[n2]] and ls[l1] and ls[l2]
+        for p in parts: p.set_visible(both and os_["coupling caps"])
+        lab.set_visible(both and os_["coupling caps"] and os_["C values"])
     for n in rc["nodes"]:  # nodes: visible if the net is ticked and any layer they touch is ticked
         vis_l = any(ls[l] for l in node_layers[n["id"]])
         for art, kind in zip(node_artists[n["id"]], ("node", "nid")):
