@@ -175,21 +175,20 @@ inline RCNet buildRC(const Design& d, const Tech& t, const Connectivity& c, cons
         const PairRec& pr = pairs[pi];
         const Segment& a = d.segs[pr.a];
         const Segment& b = d.segs[pr.b];
-        if (pr.c.side > 0 && !pr.g.clear.empty()) {
-            double clearSum = 0;
-            for (auto& iv : pr.g.clear) clearSum += iv.second - iv.first;
-            for (auto& iv0 : pr.g.clear) {
-                // With MAX_SEG_LEN the run is cut into equal pieces no longer than that, on BOTH wires, and each piece
+        if (pr.c.side > 0) {
+            for (const RunPiece& pc : pr.g.pieces) {
+                // With MAX_SEG_LEN the piece is cut into equal parts no longer than that, on BOTH wires, and each part
                 // gets its own pi: the capacitance is spread along the run the way the resistance is, not parked at the ends.
-                double len = iv0.second - iv0.first;
+                double len = pc.hi - pc.lo;
+                if (pc.fF <= 0 || len <= 0) continue;
                 if (t.minRun > 0 && len < t.minRun) {  // a sliver: no cuts of its own, attached to existing nodes later
-                    slivers.push_back({(int)pi, 0.5 * (iv0.first + iv0.second), pr.c.side * len / clearSum});
+                    slivers.push_back({(int)pi, 0.5 * (pc.lo + pc.hi), pc.fF});
                     continue;
                 }
                 int parts = t.maxSegLen > 0 ? max(1, (int)ceil(len / t.maxSegLen - 1e-9)) : 1;
                 for (int q = 0; q < parts; ++q) {
-                    double lo = iv0.first + len * q / parts, hi = iv0.first + len * (q + 1) / parts;
-                    double fF = pr.c.side * (hi - lo) / clearSum;
+                    double lo = pc.lo + len * q / parts, hi = pc.lo + len * (q + 1) / parts;
+                    double fF = pc.fF * (hi - lo) / len;
                     vector<int> A = attach(a, b, lo, hi, true, pr.g.axis);
                     vector<int> B = attach(b, a, lo, hi, true, pr.g.axis);
                     spread(A, B, a.dir == b.dir, fF, (int)pi, 's');

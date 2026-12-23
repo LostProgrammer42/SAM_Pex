@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -66,7 +67,8 @@ struct Layer {
 
 // Same-layer sidewall coupling per um of parallel run, as a function of edge spacing, for ONE layer.
 // A real captable comes from a field solver. Rows are (spacing, fF/um), spacing strictly ascending.
-// The width axis of a full captable is not modelled yet (the file format reserves it, see loadCapTables).
+// A layer's table is either width-independent (WIDTH ANY: one curve per state) or has a width axis (one curve
+// per state and width, see capCurveAt / capPairState).
 //
 // Lookup rules (at()):
 //   spacing inside [first, last] row : interpolate linearly in log-log space. Coupling falls roughly as
@@ -107,6 +109,114 @@ struct CapCurve {
     }
 };
 
+// ---------------------------------------------------------------------------------------------------------------
+// Captable v1 (study_v1 results): the coupling of a pair depends on what is on the NEAREST layer below and the
+// NEAREST layer above (layers further away changed it by <= 1.4%).  Four vertical states, each its own curve:
+enum CapEnv { ENV_NONE = 0, ENV_BELOW = 1, ENV_ABOVE = 2, ENV_BOTH = 3 };
+inline const char* capEnvName(int e) {
+    static const char* n[4] = {"NONE", "BELOW", "ABOVE", "BOTH"};
+    return (e >= 0 && e < 4) ? n[e] : "?";
+}
+inline int capEnvFromName(const string& s) {
+    for (int e = 0; e < 4; ++e)
+        if (s == capEnvName(e)) return e;
+    return -1;
+}
+
+// f(density): a partly filled neighbour layer moves the coupling this fraction of the way from the NONE curve to
+// the solid-layer curve:  c = c_none - f(density) * (c_none - c_solid).  The study found f the same at every
+// spacing (0.55 / 0.81 / 0.94 at 12.5 / 25 / 50% metal), so one small curve per layer and direction is enough.
+// Rows (density, f), density in [0,1] strictly ascending, f in [0,1]; linear interpolation, clamped at the ends.
+// No DENSITY block = present/absent only: f = 1 for any density > 0, 0 for none.
+struct DensityCurve {
+    vector<double> d, f;
+    bool empty() const { return d.empty(); }
+    double at(double x) const {
+        if (x <= 0) return 0.0;
+        if (d.empty()) return 1.0;
+        if (x <= d.front()) return f.front();
+        if (x >= d.back()) return f.back();
+        size_t hi = (size_t)(upper_bound(d.begin(), d.end(), x) - d.begin()), lo = hi - 1;
+        return f[lo] + (x - d[lo]) / (d[hi] - d[lo]) * (f[hi] - f[lo]);
+    }
+};
+
+// BLOCKTABLE: the fraction of the unblocked coupling (same spacing, same vertical state) that survives when a
+// same-layer wire of width bw sits between the pair.  Full grid spacing x blocker width; bilinear interpolation,
+// clamped to the grid at the edges.  Blocker position is not an axis (study_v1: <= 1.5% effect).
+struct BlockTable {
+    vector<double> s, w;  // grid axes, ascending
+    vector<double> frac;  // frac[i * w.size() + j] at (s[i], w[j])
+    bool empty() const { return frac.empty(); }
+    double at(double sp, double bw) const {
+        auto axis = [](const vector<double>& a, double x, size_t& lo, double& u) {
+            if (a.size() == 1 || x <= a.front()) { lo = 0; u = 0; return; }
+            if (x >= a.back()) { lo = a.size() - 2; u = 1; return; }
+            size_t hi = (size_t)(upper_bound(a.begin(), a.end(), x) - a.begin());
+            lo = hi - 1; u = (x - a[lo]) / (a[hi] - a[lo]);
+        };
+        size_t i, j; double u, v;
+        axis(s, sp, i, u); axis(w, bw, j, v);
+        size_t W = w.size();
+        auto F = [&](size_t a, size_t b) { return frac[min(a, s.size() - 1) * W + min(b, W - 1)]; };
+        return (1 - u) * (1 - v) * F(i, j) + u * (1 - v) * F(i + 1, j) + (1 - u) * v * F(i, j + 1) + u * v * F(i + 1, j + 1);
+    }
+};
+
+// Everything the v1 captable holds for one layer.
+struct LayerCapTables {
+    CapCurve env[4];            // unblocked coupling curve per vertical state (WIDTH ANY)
+    map<double, CapCurve> envW[4];  // width axis: curve per (state, wire width); empty for WIDTH ANY tables
+    int widthMode = -1;         // -1 = no CAPTABLE yet, 0 = WIDTH ANY, 1 = numeric widths
+    bool hasEnv[4] = {false, false, false, false};
+    bool legacy = false;        // the layer's table had no ENV tag: one curve used for every state
+    DensityCurve dens[2];       // [0] = nearest layer below, [1] = nearest layer above
+    BlockTable blk[4];          // per vertical state
+    // A missing state falls back to the closest one present: BOTH -> BELOW -> ABOVE -> NONE, ABOVE/BELOW -> NONE.
+    int resolve(int e) const {
+        if (hasEnv[e]) return e;
+        if (e == ENV_BOTH) return hasEnv[ENV_BELOW] ? ENV_BELOW : (hasEnv[ENV_ABOVE] ? ENV_ABOVE : ENV_NONE);
+        return ENV_NONE;
+    }
+    int resolveBlk(int e) const {
+        if (!blk[e].empty()) return e;
+        if (e == ENV_BOTH) return !blk[ENV_BELOW].empty() ? ENV_BELOW : (!blk[ENV_ABOVE].empty() ? ENV_ABOVE : ENV_NONE);
+        return ENV_NONE;
+    }
+};
+
+// Weights of the four vertical states for metal densities below / above (0 = nothing, 1 = solid).  With one side
+// empty this is exactly the study's formula c = c_none - f * (c_none - c_solid); with both sides partly filled it
+// blends the four corners bilinearly (an assumption, not measured yet).
+inline void capEnvWeights(const LayerCapTables& L, double denBelow, double denAbove, double w[4]) {
+    double fb = L.dens[0].at(denBelow), fa = L.dens[1].at(denAbove);
+    w[ENV_NONE] = (1 - fb) * (1 - fa); w[ENV_BELOW] = fb * (1 - fa);
+    w[ENV_ABOVE] = (1 - fb) * fa;      w[ENV_BOTH] = fb * fa;
+}
+
+// Coupling per um of ONE vertical state e (already resolved) at spacing s for a wire of width w.
+// Width axis: interpolated linearly in log(width) between the two nearest table widths, clamped at the ends
+// (width study: <= 0.45% off between grid widths; linear in width was up to 1.4% off).
+inline double capCurveAt(const LayerCapTables& L, int e, double s, double w) {
+    const map<double, CapCurve>& m = L.envW[e];
+    if (m.empty()) return L.env[e].at(s);
+    if (m.size() == 1 || w <= m.begin()->first) return m.begin()->second.at(s);
+    if (w >= m.rbegin()->first) return m.rbegin()->second.at(s);
+    auto hi = m.upper_bound(w);
+    auto lo = prev(hi);
+    double u = log(w / lo->first) / log(hi->first / lo->first);
+    double a = lo->second.at(s), b = hi->second.at(s);
+    return a + u * (b - a);
+}
+// A facing pair of widths wA, wB (each = the wire's extent across the gap): geometric mean of the two wires'
+// own-width values (width study: 0.52% mean / 1.98% worst over 64 unequal pairs; the average width was up to 11%
+// off).  WIDTH ANY tables: the one curve, unchanged.
+inline double capPairState(const LayerCapTables& L, int e, double s, double wA, double wB) {
+    if (L.envW[e].empty()) return L.env[e].at(s);
+    double a = capCurveAt(L, e, s, wA), b = capCurveAt(L, e, s, wB);
+    return sqrt(a * b);
+}
+
 struct Tech {
     vector<Layer> layers;  // sorted bottom -> top by zBottom
     double epsR = 3.9;
@@ -116,9 +226,28 @@ struct Tech {
     double minRun = 0;     // um; facing runs shorter than this get no cuts of their own (MIN_RUN); 0 = off
     double maxSegLen = 0;  // um; if > 0, wires are cut so no resistor is longer than this (MAX_SEG_LEN)
     bool useTable = false;    // COUPLING_MODEL TABLE: same-layer coupling comes from `curves`, not the formula
+    bool capEnvOn = false;    // CAP_ENV ON: sidewall C from the v1 captable (vertical state, density, blockers)
+    double densityWindow = 1.0;  // DENSITY_WINDOW (um): length of the windows the layer density is measured over
     string captableFile;      // CAPTABLE_FILE (path as written in tech.cfg)
     vector<CapCurve> curves;  // one per layer index; an empty curve means "no table for this layer"
+                              // (= the ENV NONE curve, or the untagged curve; width tables: the narrowest width's
+                              // NONE curve -- only used for checks, extraction goes through capCouplingNone)
+    vector<LayerCapTables> capEnv;  // v1 captable per layer: curves per vertical state, density, blocker tables
     map<string, double> cutR; // ohm per cut, by cut-layer name (CUT_R lines); a via's R = cutR / number of cuts
+    bool interOn = false;     // INTERLAYER ON: adjacent-layer coupling from the FastCap2 inter-layer table
+    string interlayerFile;    // INTERLAYER_FILE (as written); interlayerPath = resolved against the tech file's folder
+    string interlayerPath;
+    bool armOn = false;       // INTERLAYER_ARM ON: crossing arm factors (needs INTERLAYER ON)
+    bool dedupOn = false;     // INTERLAYER_DEDUP ON: one crossing value per spot (needs INTERLAYER ON)
+    bool groundOn = false;    // GROUND ON: capacitance to the substrate, model v3 (GROUND_V3_FILE, shape-based)
+    string groundV3File, groundV3Path;
+    bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
+    string armFile, armPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
+    bool endOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
+    string endFile, endPath;  // SAMELAYER_END_FILE, resolved like INTERLAYER_FILE
+    bool endEnvOn = false;    // SAMELAYER_END_ENV ON: v2, the ends' surroundings (ENDINLINE / ENDFAR in the end table)
+    bool endCapEnvLocal = true;  // SAMELAYER_END_CAPENV LOCAL|NONE: with CAP_ENV ON, the ends use CAP_ENV's per-um value
+                                 // at each end (LOCAL) or the unshielded one (NONE)
 
     int layerIndex(const string& n) const {
         for (size_t i = 0; i < layers.size(); ++i)
@@ -132,29 +261,103 @@ struct Tech {
     }
 };
 
+// CAP_ENV OFF table lookup: the NONE curve (WIDTH ANY: exactly t.curves, as before).
+inline double capCouplingNone(const Tech& t, int layer, double spacing, double wA, double wB) {
+    if (layer >= (int)t.capEnv.size() || t.capEnv[layer].envW[ENV_NONE].empty()) return t.curves[layer].at(spacing);
+    return capPairState(t.capEnv[layer], ENV_NONE, spacing, wA, wB);
+}
+// CAP_ENV ON lookup.  denBelow / denAbove: metal density (0..1) of the nearest layer below / above over the pair;
+// wA, wB: the two wires' widths across the gap (only used by width tables).
+inline double capCouplingEnv(const Tech& t, int layer, double spacing, double denBelow, double denAbove,
+                             double wA = 0, double wB = 0) {
+    const LayerCapTables& L = t.capEnv[layer];
+    double w[4]; capEnvWeights(L, denBelow, denAbove, w);
+    double c = 0;
+    for (int e = 0; e < 4; ++e)
+        if (w[e] > 0) c += w[e] * capPairState(L, L.resolve(e), spacing, wA, wB);
+    return c;
+}
+// Fraction of the unblocked coupling that survives a same-layer blocker of width bw.  No BLOCKTABLE for the layer
+// at all = 0, i.e. today's behaviour (a blocked stretch couples nothing).
+inline double capBlockedFraction(const Tech& t, int layer, double spacing, double bw, double denBelow, double denAbove) {
+    const LayerCapTables& L = t.capEnv[layer];
+    if (L.blk[ENV_NONE].empty()) return 0.0;
+    double w[4]; capEnvWeights(L, denBelow, denAbove, w);
+    double f = 0;
+    for (int e = 0; e < 4; ++e)
+        if (w[e] > 0) f += w[e] * L.blk[L.resolveBlk(e)].at(spacing, bw);
+    return f;
+}
+
 // captable.cfg format (whitespace separated, '#' starts a comment):
 //
-//   CAPTABLE <layer> WIDTH ANY
+//   CAPTABLE <layer> WIDTH ANY|<width_um> [ENV NONE|BELOW|ABOVE|BOTH]
 //     <spacing_um>  <coupling_fF_per_um>
 //     ...                                  (>= 2 rows, spacing strictly ascending)
 //   END
 //
-// "WIDTH ANY" means the table does not depend on wire width. A numeric width (a width-indexed table) and a
-// third column are reserved for later and are rejected for now, so old files cannot be misread.
+//   DENSITY <layer> BELOW|ABOVE           (optional; f vs metal density of the nearest layer below / above)
+//     <density 0..1>  <f 0..1>            (>= 2 rows, density strictly ascending)
+//   END
+//
+//   BLOCKTABLE <layer> ENV NONE|BELOW|ABOVE|BOTH      (optional; surviving fraction behind a same-layer blocker)
+//     <spacing_um>  <blocker_width_um>  <fraction 0..1>
+//     ...                                  (a full grid: every spacing with every width, exactly once)
+//   END
+//
+// "WIDTH ANY" means the table does not depend on wire width.  A numeric width gives the curve for wires of that
+// width (both wires of the pair that width when generated); a layer then has one CAPTABLE per width and state, and
+// every state present must have the same widths as its ENV NONE.  A layer is either all WIDTH ANY or all numeric.
+// A third column in the rows is rejected.
+// A CAPTABLE without ENV is the old format: that one curve is used for every vertical state, and the layer may
+// then have no ENV-tagged CAPTABLE. A layer with ENV-tagged tables must have ENV NONE (it is also what t.curves
+// holds, i.e. what extraction uses today); missing states fall back as in LayerCapTables::resolve.
 inline bool loadCapTables(const string& path, Tech& t) {
     ifstream f(path);
     if (!f) {
         fprintf(stderr, "error: cannot open captable file '%s'\n", path.c_str());
         return false;
     }
+    if (!t.interlayerFile.empty()) {   // relative to the tech file's folder, like the captable
+        t.interlayerPath = t.interlayerFile;
+        size_t sl = path.find_last_of("/\\");
+        if (t.interlayerPath[0] != '/' && sl != string::npos) t.interlayerPath = path.substr(0, sl + 1) + t.interlayerPath;
+    }
+    if (!t.groundV3File.empty()) {
+        t.groundV3Path = t.groundV3File;
+        size_t sl = path.find_last_of("/\\");
+        if (t.groundV3Path[0] != '/' && sl != string::npos) t.groundV3Path = path.substr(0, sl + 1) + t.groundV3Path;
+    }
+    if (!t.armFile.empty()) {
+        t.armPath = t.armFile;
+        size_t sl = path.find_last_of("/\\");
+        if (t.armPath[0] != '/' && sl != string::npos) t.armPath = path.substr(0, sl + 1) + t.armPath;
+    }
+    if (!t.endFile.empty()) {
+        t.endPath = t.endFile;
+        size_t sl = path.find_last_of("/\\");
+        if (t.endPath[0] != '/' && sl != string::npos) t.endPath = path.substr(0, sl + 1) + t.endPath;
+    }
     t.curves.assign(t.layers.size(), CapCurve());
+    t.capEnv.assign(t.layers.size(), LayerCapTables());
     string line;
     int lineNo = 0;
+    enum Mode { NONE_OPEN, CURVE, DENS, BLOCK } mode = NONE_OPEN;
     CapCurve* cur = nullptr;
+    DensityCurve* dcur = nullptr;
+    BlockTable* bcur = nullptr;
+    vector<array<double, 3>> brows;   // rows of the BLOCKTABLE being read
+    string blockName;                 // for messages, e.g. "met1 ENV BELOW"
+    int curLayer = -1, curEnv = -1;
+    bool curAny = true;
     set<string> seen;
     auto fail = [&](const string& msg) {
         fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNo, msg.c_str());
         return false;
+    };
+    auto layerOf = [&](const string& lname, int& li) {
+        li = t.layerIndex(lname);
+        return li >= 0;
     };
     while (getline(f, line)) {
         ++lineNo;
@@ -163,36 +366,157 @@ inline bool loadCapTables(const string& path, Tech& t) {
         istringstream ss(line);
         string kw;
         if (!(ss >> kw)) continue;
-        if (kw == "CAPTABLE") {
-            if (cur) return fail("CAPTABLE found before END of the previous table");
-            string lname, wkw, wval;
-            if (!(ss >> lname >> wkw >> wval) || wkw != "WIDTH") return fail("expected: CAPTABLE <layer> WIDTH ANY");
-            if (wval != "ANY") return fail("width-indexed tables are not supported yet; use WIDTH ANY");
-            int li = t.layerIndex(lname);
-            if (li < 0) return fail("unknown layer '" + lname + "' (not in the tech file)");
-            if (!seen.insert(lname).second) return fail("second CAPTABLE for layer '" + lname + "'");
-            cur = &t.curves[li];
-            cur->layerName = lname;
+        if (kw == "CAPTABLE" || kw == "DENSITY" || kw == "BLOCKTABLE") {
+            if (mode != NONE_OPEN) return fail(kw + " found before END of the previous block (" + blockName + ")");
+            string lname;
+            if (!(ss >> lname)) return fail("expected a layer name after " + kw);
+            int li;
+            if (!layerOf(lname, li)) return fail("unknown layer '" + lname + "' (not in the tech file)");
+            LayerCapTables& L = t.capEnv[li];
+            if (kw == "CAPTABLE") {
+                string wkw, wval, ekw, eval;
+                if (!(ss >> wkw >> wval) || wkw != "WIDTH") return fail("expected: CAPTABLE <layer> WIDTH ANY|<width> [ENV <state>]");
+                bool any = (wval == "ANY");
+                double wid = 0;
+                if (!any) {
+                    char* endp = nullptr;
+                    wid = strtod(wval.c_str(), &endp);
+                    if (endp == wval.c_str() || *endp != 0 || !(wid > 0))
+                        return fail("WIDTH must be ANY or a width in um > 0, got '" + wval + "'");
+                }
+                if (L.widthMode >= 0 && L.widthMode != (any ? 0 : 1))
+                    return fail("layer '" + lname + "' mixes WIDTH ANY and numeric widths");
+                L.widthMode = any ? 0 : 1;
+                int e = -1;
+                if (ss >> ekw) {
+                    if (ekw != "ENV" || !(ss >> eval)) return fail("expected: CAPTABLE <layer> WIDTH <w> ENV NONE|BELOW|ABOVE|BOTH");
+                    e = capEnvFromName(eval);
+                    if (e < 0) return fail("unknown ENV '" + eval + "' (NONE, BELOW, ABOVE or BOTH)");
+                }
+                string wtag = any ? "" : " WIDTH " + wval;
+                bool anyTagged = L.hasEnv[1] || L.hasEnv[2] || L.hasEnv[3] || (L.hasEnv[0] && !L.legacy);
+                if (e < 0) {   // old format: one curve (per width) for every state
+                    if (anyTagged) return fail("layer '" + lname + "' mixes a CAPTABLE without ENV and ENV-tagged ones");
+                    if (any ? L.legacy : L.envW[ENV_NONE].count(wid) > 0)
+                        return fail("second CAPTABLE for layer '" + lname + "'" + wtag);
+                    L.legacy = true; L.hasEnv[ENV_NONE] = true; e = ENV_NONE;
+                    blockName = lname + wtag;
+                } else {
+                    if (L.legacy) return fail("layer '" + lname + "' mixes a CAPTABLE without ENV and ENV-tagged ones");
+                    if (any ? L.hasEnv[e] : L.envW[e].count(wid) > 0)
+                        return fail("second CAPTABLE for layer '" + lname + "'" + wtag + " ENV " + capEnvName(e));
+                    L.hasEnv[e] = true;
+                    blockName = lname + wtag + " ENV " + capEnvName(e);
+                }
+                cur = any ? &L.env[e] : &L.envW[e][wid];
+                cur->layerName = lname;
+                curLayer = li; curEnv = e; curAny = any; mode = CURVE;
+            } else if (kw == "DENSITY") {
+                string dir;
+                if (!(ss >> dir) || (dir != "BELOW" && dir != "ABOVE")) return fail("expected: DENSITY <layer> BELOW|ABOVE");
+                int k = dir == "BELOW" ? 0 : 1;
+                if (!seen.insert("DENSITY " + lname + " " + dir).second) return fail("second DENSITY " + lname + " " + dir);
+                dcur = &L.dens[k]; blockName = "DENSITY " + lname + " " + dir; mode = DENS;
+            } else {
+                string ekw, eval;
+                if (!(ss >> ekw >> eval) || ekw != "ENV") return fail("expected: BLOCKTABLE <layer> ENV NONE|BELOW|ABOVE|BOTH");
+                int e = capEnvFromName(eval);
+                if (e < 0) return fail("unknown ENV '" + eval + "' (NONE, BELOW, ABOVE or BOTH)");
+                if (!L.blk[e].empty() || !seen.insert("BLOCK " + lname + " " + eval).second)
+                    return fail("second BLOCKTABLE " + lname + " ENV " + eval);
+                bcur = &L.blk[e]; brows.clear(); blockName = "BLOCKTABLE " + lname + " ENV " + eval; mode = BLOCK;
+            }
         } else if (kw == "END") {
-            if (!cur) return fail("END without CAPTABLE");
-            if (cur->s.size() < 2) return fail("table for '" + cur->layerName + "' needs at least 2 rows");
-            cur = nullptr;
+            if (mode == NONE_OPEN) return fail("END without CAPTABLE");
+            if (mode == CURVE) {
+                if (cur->s.size() < 2) return fail("table for '" + blockName + "' needs at least 2 rows");
+                if (curEnv == ENV_NONE && curAny) t.curves[curLayer] = *cur;   // what extraction uses
+            } else if (mode == DENS) {
+                if (dcur->d.size() < 2) return fail(blockName + " needs at least 2 rows");
+            } else {   // BLOCK: rows must form a full spacing x width grid
+                if (brows.empty()) return fail(blockName + " has no rows");
+                vector<double> S, W;
+                for (auto& r : brows) { S.push_back(r[0]); W.push_back(r[1]); }
+                auto uniq = [](vector<double>& v) {
+                    sort(v.begin(), v.end());
+                    vector<double> o;
+                    for (double x : v) if (o.empty() || fabs(x - o.back()) > 1e-9) o.push_back(x);
+                    v = o;
+                };
+                uniq(S); uniq(W);
+                if (S.size() * W.size() != brows.size())
+                    return fail(blockName + ": rows do not form a full grid (" + to_string(S.size()) + " spacings x " +
+                                to_string(W.size()) + " widths needs " + to_string(S.size() * W.size()) +
+                                " rows, got " + to_string(brows.size()) + ")");
+                bcur->s = S; bcur->w = W; bcur->frac.assign(S.size() * W.size(), -1);
+                for (auto& r : brows) {
+                    size_t i = (size_t)(lower_bound(S.begin(), S.end(), r[0] - 1e-9) - S.begin());
+                    size_t j = (size_t)(lower_bound(W.begin(), W.end(), r[1] - 1e-9) - W.begin());
+                    double& slot = bcur->frac[i * W.size() + j];
+                    if (slot >= 0) return fail(blockName + ": spacing " + to_string(r[0]) + " width " + to_string(r[1]) + " given twice");
+                    slot = r[2];
+                }
+            }
+            mode = NONE_OPEN; cur = nullptr; dcur = nullptr; bcur = nullptr;
         } else {
-            if (!cur) return fail("data row outside a CAPTABLE block");
-            double sp, cv;
+            if (mode == NONE_OPEN) return fail("data row outside a CAPTABLE block");
             istringstream rs(line);
-            if (!(rs >> sp >> cv)) return fail("expected a row: <spacing_um> <coupling_fF_per_um>");
             string extra;
-            if (rs >> extra) return fail("unexpected third column (width-indexed rows are not supported yet)");
-            if (!(sp > 0)) return fail("spacing must be > 0");
-            if (!(cv >= 0)) return fail("coupling must be >= 0");
-            if (!cur->s.empty() && !(sp > cur->s.back()))
-                return fail("spacing must be strictly increasing within a table");
-            cur->s.push_back(sp);
-            cur->c.push_back(cv);
+            if (mode == CURVE) {
+                double sp, cv;
+                if (!(rs >> sp >> cv)) return fail("expected a row: <spacing_um> <coupling_fF_per_um>");
+                if (rs >> extra) return fail("unexpected third column (a row is <spacing_um> <coupling_fF_per_um>)");
+                if (!(sp > 0)) return fail("spacing must be > 0");
+                if (!(cv >= 0)) return fail("coupling must be >= 0");
+                if (!cur->s.empty() && !(sp > cur->s.back()))
+                    return fail("spacing must be strictly increasing within a table");
+                cur->s.push_back(sp);
+                cur->c.push_back(cv);
+            } else if (mode == DENS) {
+                double d, fv;
+                if (!(rs >> d >> fv) || (rs >> extra)) return fail("expected a row: <density 0..1> <f 0..1>");
+                if (!(d >= 0 && d <= 1)) return fail("density must be in [0, 1]");
+                if (!(fv >= 0 && fv <= 1)) return fail("f must be in [0, 1]");
+                if (!dcur->d.empty() && !(d > dcur->d.back())) return fail("density must be strictly increasing");
+                dcur->d.push_back(d); dcur->f.push_back(fv);
+            } else {
+                double sp, bw, fr;
+                if (!(rs >> sp >> bw >> fr) || (rs >> extra))
+                    return fail("expected a row: <spacing_um> <blocker_width_um> <fraction 0..1>");
+                if (!(sp > 0) || !(bw > 0)) return fail("spacing and blocker width must be > 0");
+                if (!(fr >= 0 && fr <= 1)) return fail("fraction must be in [0, 1]");
+                brows.push_back({sp, bw, fr});
+            }
         }
     }
-    if (cur) return fail("missing END for table '" + cur->layerName + "'");
+    if (mode != NONE_OPEN) return fail("missing END for " + blockName);
+    for (size_t i = 0; i < t.layers.size(); ++i) {
+        const LayerCapTables& L = t.capEnv[i];
+        bool anyEnv = L.hasEnv[1] || L.hasEnv[2] || L.hasEnv[3];
+        if (anyEnv && !L.hasEnv[ENV_NONE]) {
+            fprintf(stderr, "error: %s: layer %s has ENV-tagged CAPTABLEs but no ENV NONE\n", path.c_str(), t.layers[i].name.c_str());
+            return false;
+        }
+        if (L.widthMode == 1) {   // width axis: every state present has the same widths as ENV NONE
+            for (int e = 1; e < 4; ++e) {
+                if (!L.hasEnv[e]) continue;
+                bool same = L.envW[e].size() == L.envW[ENV_NONE].size();
+                for (auto it = L.envW[e].begin(), jt = L.envW[ENV_NONE].begin(); same && it != L.envW[e].end(); ++it, ++jt)
+                    same = fabs(it->first - jt->first) < 1e-12;
+                if (!same) {
+                    fprintf(stderr, "error: %s: layer %s ENV %s has different widths than its ENV NONE\n", path.c_str(),
+                            t.layers[i].name.c_str(), capEnvName(e));
+                    return false;
+                }
+            }
+            t.curves[i] = L.envW[ENV_NONE].begin()->second;   // narrowest width: used by the checks only
+        }
+        bool anyBlk = !L.blk[1].empty() || !L.blk[2].empty() || !L.blk[3].empty();
+        if (anyBlk && L.blk[ENV_NONE].empty()) {
+            fprintf(stderr, "error: %s: layer %s has BLOCKTABLEs but no BLOCKTABLE ENV NONE\n", path.c_str(), t.layers[i].name.c_str());
+            return false;
+        }
+    }
     return true;
 }
 
@@ -260,6 +584,21 @@ inline bool loadTech(const string& path, Tech& t) {
                 fprintf(stderr, "error: bad MIN_RUN line (expected a length in um, 0 = off): %s\n", line.c_str());
                 return false;
             }
+        } else if (kw == "CAP_ENV") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.capEnvOn = true;
+            else if (v == "OFF") t.capEnvOn = false;
+            else {
+                fprintf(stderr, "error: bad CAP_ENV line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "DENSITY_WINDOW") {
+            if (!(ss >> t.densityWindow) || !(t.densityWindow > 0)) {
+                fprintf(stderr, "error: bad DENSITY_WINDOW line (expected a length in um > 0): %s\n", line.c_str());
+                return false;
+            }
         } else if (kw == "MAX_SEG_LEN") {
             if (!(ss >> t.maxSegLen) || t.maxSegLen < 0) {
                 fprintf(stderr, "error: bad MAX_SEG_LEN line (expected a length in um, 0 = off): %s\n", line.c_str());
@@ -276,6 +615,97 @@ inline bool loadTech(const string& path, Tech& t) {
             }
         } else if (kw == "CAPTABLE_FILE") {
             ss >> t.captableFile;
+        } else if (kw == "INTERLAYER_FILE") {
+            ss >> t.interlayerFile;
+        } else if (kw == "INTERLAYER_ARM_FILE") {
+            ss >> t.armFile;
+        } else if (kw == "SAMELAYER_END_FILE") {
+            ss >> t.endFile;
+        } else if (kw == "SAMELAYER_END_ENV") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.endEnvOn = true;
+            else if (v == "OFF") t.endEnvOn = false;
+            else {
+                fprintf(stderr, "error: bad SAMELAYER_END_ENV line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "SAMELAYER_END") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.endOn = true;
+            else if (v == "OFF") t.endOn = false;
+            else {
+                fprintf(stderr, "error: bad SAMELAYER_END line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "GROUND_FILE") {
+            fprintf(stderr, "error: GROUND_FILE (ground model v1) was removed -- v1 is shelved; use GROUND_V3_FILE\n");
+            return false;
+        } else if (kw == "SAMELAYER_END_CAPENV") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "LOCAL" || v == "NONE") t.endCapEnvLocal = v == "LOCAL";
+            else {
+                fprintf(stderr, "error: bad SAMELAYER_END_CAPENV line (expected LOCAL or NONE): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "GROUND_V3_FILE") {
+            ss >> t.groundV3File;
+        } else if (kw == "GROUND_MODEL" || kw == "GROUND_MIRROR") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (kw == "GROUND_MODEL" && v == "V3") {}   // v3 is the only model now; the line is allowed but not needed
+            else if (kw == "GROUND_MIRROR" && (v == "ON" || v == "OFF")) t.groundMirror = v == "ON";
+            else {
+                fprintf(stderr, "error: bad %s line (expected %s): %s\n", kw.c_str(),
+                        kw == "GROUND_MODEL" ? "V3 (v1 was removed)" : "ON or OFF", line.c_str());
+                return false;
+            }
+        } else if (kw == "GROUND") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.groundOn = true;
+            else if (v == "OFF") t.groundOn = false;
+            else {
+                fprintf(stderr, "error: bad GROUND line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "INTERLAYER_DEDUP") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.dedupOn = true;
+            else if (v == "OFF") t.dedupOn = false;
+            else {
+                fprintf(stderr, "error: bad INTERLAYER_DEDUP line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "INTERLAYER_ARM") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.armOn = true;
+            else if (v == "OFF") t.armOn = false;
+            else {
+                fprintf(stderr, "error: bad INTERLAYER_ARM line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
+        } else if (kw == "INTERLAYER") {
+            string v;
+            ss >> v;
+            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
+            if (v == "ON") t.interOn = true;
+            else if (v == "OFF") t.interOn = false;
+            else {
+                fprintf(stderr, "error: bad INTERLAYER line (expected ON or OFF): %s\n", line.c_str());
+                return false;
+            }
         } else if (kw == "RSHEET") {
             string ln;
             double v;

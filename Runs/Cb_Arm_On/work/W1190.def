@@ -1,0 +1,27 @@
+VERSION 5.7 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN W1190 ;
+UNITS DISTANCE MICRONS 10000 ;
+DIEAREA ( -4500 -4500 ) ( 49500 49500 ) ;
+
+SPECIALNETS 6 ;
+   - Net.1
+      + ROUTED li1 1700 ( 41780 34740 ) ( 45000 34740 )
+      NEW li1 2550 ( 43055 35590 ) ( 43055 43640 ) ;
+   - Net.2
+      + ROUTED li1 2250 ( 41080 31065 ) ( 45000 31065 ) ;
+   - VSS
+      + ROUTED li1 1700 ( 0 19290 ) ( 45000 19290 )
+      NEW met1 4800 ( 0 19290 ) ( 45000 19290 ) ;
+   - clknet_7_89__leaf_clk
+      + ROUTED met2 1400 ( 28730 0 ) ( 28730 45000 ) ;
+   - fdct_doe
+      + ROUTED met2 2530 ( 1265 34440 ) ( 1265 38140 )
+      NEW met2 1400 ( 1130 38140 ) ( 1130 45000 )
+      NEW met3 2780 ( 1390 34640 ) ( 1390 37940 ) ;
+   - fdct_zigzag.dct_mod.dct_block_7.dct_unit_0.macu.ext_mult_res14
+      + ROUTED met2 1400 ( 33330 0 ) ( 33330 45000 ) ;
+END SPECIALNETS
+
+END DESIGN

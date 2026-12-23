@@ -1,0 +1,270 @@
+1552 windows.  Part 1: 25682 net pairs whose pex coupling is all same-layer: pex 2009.62 fF vs RWCap 2199.35 fF (x0.91)
+   median pex/RWCap per pair 0.833   (3745 pairs have no RWCap value)
+
+== by layer
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   li1                            |  15170    637.71    782.82      0.81    0.79   0.41   1.17
+   met1                           |   4093    366.70    372.88      0.98    0.82   0.39   1.40
+   met2                           |   4273    521.69    504.19      1.03    0.99   0.44   1.50
+   met3                           |   1471    437.29    473.75      0.92    0.94   0.43   1.12
+   mixed                          |    675     46.22     65.71      0.70    0.67   0.44   1.06
+
+== by spacing
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   1x                             |   4214    264.42    338.64      0.78    0.75   0.45   1.00
+   <=1.5x                         |   3356    623.39    666.81      0.93    0.88   0.48   1.11
+   <=2.5x                         |   2572    385.07    390.24      0.99    0.95   0.45   1.23
+   >2.5x                          |  11092    382.13    366.79      1.04    0.91   0.29   1.66
+   mixed                          |   4448    354.61    436.87      0.81    0.80   0.53   1.02
+
+== by facing run
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0.5-1                          |   1584     85.15     94.99      0.90    0.91   0.53   1.19
+   1-2                            |    988     80.90     89.13      0.91    0.98   0.45   1.45
+   <0.5                           |  14478    386.16    560.61      0.69    0.67   0.34   1.13
+   >=2                            |   4136   1018.43    954.63      1.07    1.10   0.86   1.54
+   mixed                          |   4496    438.98    499.99      0.88    0.87   0.64   1.16
+
+== by run ends
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0 overhang                     |   5717    787.77    747.15      1.05    1.01   0.47   1.51
+   0 overhang + split             |   2331    309.59    299.01      1.04    1.03   0.62   1.52
+   1 overhang                     |   5081    203.98    247.43      0.82    0.74   0.36   1.25
+   1 overhang + split             |    502     19.00     27.09      0.70    0.59   0.29   1.05
+   2 overhang                     |   4474    202.59    284.46      0.71    0.63   0.29   0.97
+   mixed                          |   7577    486.70    594.21      0.82    0.82   0.54   1.21
+
+== by overhang length
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0.25-0.5                       |   1676     77.85     92.68      0.84    0.80   0.37   1.05
+   0.5-1                          |   1601     59.12     73.74      0.80    0.73   0.31   1.06
+   <0.25                          |   1718     52.03     59.35      0.88    0.83   0.47   1.60
+   >=1                            |   4240    168.89    243.45      0.69    0.53   0.28   0.96
+   none                           |   8428   1113.86   1061.41      1.05    1.02   0.50   1.56
+   mixed                          |   8019    537.86    668.72      0.80    0.81   0.53   1.12
+
+== by run ends x facing run
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0 overhang, <0.5               |   2653     36.18     46.12      0.78    0.73   0.35   1.36
+   0 overhang, 0.5-1              |    237      6.34      6.30      1.01    0.98   0.14   1.56
+   0 overhang, 1-2                |     73      2.77      2.74      1.01    1.00   0.40   3.55
+   0 overhang, >=2                |   2734    740.21    689.65      1.07    1.11   0.88   1.56
+   0 overhang + split, <0.5       |    298      2.60      3.06      0.85    0.61   0.23   1.18
+   0 overhang + split, 0.5-1      |    190      4.26      4.07      1.05    0.96   0.32   1.41
+   0 overhang + split, 1-2        |    413     38.99     40.20      0.97    0.98   0.71   1.59
+   0 overhang + split, >=2        |   1133    219.84    209.71      1.05    1.07   0.82   1.51
+   1 overhang, <0.5               |   3690     72.92    112.05      0.65    0.63   0.34   1.21
+   1 overhang, 0.5-1              |    695     39.24     44.63      0.88    0.91   0.66   1.10
+   1 overhang, 1-2                |    228     17.38     19.12      0.91    1.00   0.46   1.43
+   1 overhang, >=2                |    251     53.50     50.36      1.06    1.08   0.76   1.53
+   1 overhang + split, <0.5       |    370      9.74     17.39      0.56    0.55   0.27   0.88
+   1 overhang + split, 0.5-1      |     30      0.79      0.83      0.95    0.78   0.40   1.39
+   1 overhang + split, 1-2        |      8      0.93      0.95      0.97    1.03   0.72   1.67
+   1 overhang + split, >=2        |     10      2.09      2.08      1.01    0.98   0.05   2.07
+   2 overhang, <0.5               |   3095     69.26    126.15      0.55    0.51   0.23   0.82
+   2 overhang, 0.5-1              |    381     29.61     34.07      0.87    0.86   0.66   1.03
+   2 overhang, 1-2                |    253     19.34     24.72      0.78    0.96   0.38   1.05
+   2 overhang, >=2                |      5      1.85      1.94      0.95    0.93   0.88   1.10
+   mixed                          |   8935    641.77    763.20      0.84    0.83   0.56   1.20
+
+== by run ends x spacing
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0 overhang, 1x                 |    409     21.10     23.58      0.89    0.80   0.56   1.05
+   0 overhang, <=1.5x             |   1094    404.96    407.86      0.99    0.97   0.68   1.13
+   0 overhang, <=2.5x             |    561    172.50    151.71      1.14    1.15   1.03   1.22
+   0 overhang, >2.5x              |   3633    187.12    161.45      1.16    1.06   0.34   1.74
+   0 overhang + split, 1x         |     31      3.13      3.22      0.97    1.02   0.83   1.10
+   0 overhang + split, <=1.5x     |    250     89.43     93.22      0.96    0.97   0.81   1.09
+   0 overhang + split, <=2.5x     |    456    113.89    111.75      1.02    1.01   0.90   1.13
+   0 overhang + split, >2.5x      |   1501     83.41     71.88      1.16    1.12   0.39   1.73
+   1 overhang, 1x                 |   1420     80.07     99.68      0.80    0.73   0.45   0.99
+   1 overhang, <=1.5x             |    841     48.73     60.22      0.81    0.72   0.43   1.04
+   1 overhang, <=2.5x             |    554     15.51     20.71      0.75    0.79   0.34   1.66
+   1 overhang, >2.5x              |   1919     30.62     34.81      0.88    0.68   0.23   1.53
+   1 overhang + split, 1x         |     40      2.58      4.26      0.61    0.61   0.30   1.03
+   1 overhang + split, <=1.5x     |     33      3.47      4.29      0.81    0.83   0.44   1.06
+   1 overhang + split, <=2.5x     |     46      2.73      4.86      0.56    0.49   0.33   0.95
+   1 overhang + split, >2.5x      |    298      3.54      4.88      0.73    0.53   0.08   1.04
+   2 overhang, 1x                 |   1163     74.59    103.73      0.72    0.66   0.33   0.99
+   2 overhang, <=1.5x             |    385     14.55     23.33      0.62    0.57   0.28   0.88
+   2 overhang, <=2.5x             |    207      4.77      9.20      0.52    0.48   0.32   0.77
+   2 overhang, >2.5x              |   1526     14.22     27.37      0.52    0.41   0.10   0.96
+   mixed                          |   9315    638.68    777.35      0.82    0.82   0.53   1.15
+
+== by between
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0                              |  19857   1855.86   2056.77      0.90    0.83   0.44   1.19
+   <50%                           |   3952     96.25     82.42      1.17    0.95   0.14   1.78
+   >=50%                          |    148      0.10      0.91      0.11    0.01   0.00   0.60
+   mixed                          |   1725     57.41     59.25      0.97    0.83   0.53   1.56
+
+== by above/below
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   above full                     |    218      5.54     13.89      0.40    0.39   0.25   0.56
+   above full, below none         |     18      0.18      0.47      0.39    0.39   0.32   0.58
+   above full, below part         |      3      0.06      0.12      0.52    0.47   0.43   0.51
+   above none                     |   5013    200.12    241.06      0.83    0.80   0.39   1.26
+   above none, below full         |     58      0.95      1.99      0.48    0.45   0.29   0.62
+   above none, below none         |   1446    195.38    230.89      0.85    0.61   0.32   1.09
+   above none, below part         |   3311    544.17    546.51      1.00    0.97   0.43   1.33
+   above part                     |   6616    203.12    238.89      0.85    0.80   0.35   1.18
+   above part, below full         |     26      0.95      1.73      0.55    0.55   0.48   0.66
+   above part, below none         |    610     80.72     82.44      0.98    0.78   0.40   1.37
+   above part, below part         |   2647    339.05    296.32      1.14    1.13   0.52   1.70
+   mixed                          |   5716    439.38    545.05      0.81    0.80   0.53   1.15
+
+== by wire widths
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   both min                       |   5750   1101.55   1048.89      1.05    1.05   0.71   1.53
+   both wider                     |   6536    175.17    226.84      0.77    0.70   0.33   1.14
+   one wider                      |   6675    271.09    365.98      0.74    0.65   0.32   1.16
+   mixed                          |   6721    461.81    557.65      0.83    0.82   0.56   1.17
+
+== by window edge
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   0.5-1                          |   5794    201.78    274.06      0.74    0.67   0.34   1.08
+   <0.5                           |   9477   1184.39   1165.32      1.02    0.96   0.41   1.44
+   >=1                            |   4814    222.16    273.76      0.81    0.79   0.36   1.28
+   mixed                          |   5597    401.29    486.20      0.83    0.82   0.55   1.11
+
+== by end crowding
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   -+-                            |    222     14.27     13.18      1.08    0.99   0.29   1.36
+   1-3s+-                         |     20      1.43      1.57      0.91    0.75   0.40   1.21
+   1-3s+1-3s                      |    202     10.66     12.92      0.82    0.86   0.40   1.04
+   1-3s+free                      |   1604     74.47     97.03      0.77    0.70   0.42   1.00
+   <=1s+-                         |    312      4.56      4.40      1.04    0.86   0.12   1.53
+   <=1s+1-3s                      |    556     16.84     21.21      0.79    0.80   0.38   1.38
+   <=1s+<=1s                      |   2526     27.09     25.24      1.07    0.74   0.17   1.66
+   <=1s+free                      |   3980     78.39     96.46      0.81    0.74   0.29   1.40
+   free+-                         |   3066    368.99    393.21      0.94    0.92   0.51   1.36
+   free+free                      |   4900    851.04    856.92      0.99    0.94   0.35   1.37
+   mixed                          |   8294    561.89    677.22      0.83    0.82   0.53   1.15
+
+== by end crowding x run ends
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   -+-, 0 overhang                |    222     14.27     13.18      1.08    0.99   0.29   1.36
+   1-3s+-, 0 overhang             |      6      0.59      0.60      0.99    1.04   0.56   1.21
+   1-3s+-, 1 overhang             |     12      0.70      0.84      0.84    0.66   0.05   0.91
+   1-3s+1-3s, 0 overhang          |     42      1.18      1.39      0.85    0.96   0.56   1.09
+   1-3s+1-3s, 1 overhang          |     44      1.78      2.15      0.83    0.80   0.57   1.03
+   1-3s+1-3s, 2 overhang          |    114      7.50      9.13      0.82    0.85   0.37   1.04
+   1-3s+free, 0 overhang          |    348     10.01     13.82      0.72    0.75   0.44   0.99
+   1-3s+free, 1 overhang          |    690     33.93     41.35      0.82    0.72   0.44   0.99
+   1-3s+free, 2 overhang          |    494     25.16     34.14      0.74    0.61   0.36   1.02
+   <=1s+-, 0 overhang             |     65      1.22      1.03      1.18    1.09   0.56   1.84
+   <=1s+-, 1 overhang             |    213      2.39      2.56      0.93    0.57   0.05   1.23
+   <=1s+1-3s, 0 overhang          |    129      2.36      2.83      0.83    0.71   0.45   1.04
+   <=1s+1-3s, 1 overhang          |    179      6.98      8.24      0.85    0.87   0.58   1.10
+   <=1s+1-3s, 2 overhang          |    164      4.31      7.55      0.57    0.58   0.26   0.89
+   <=1s+<=1s, 0 overhang          |    844      9.36      6.65      1.41    0.71   0.36   1.32
+   <=1s+<=1s, 1 overhang          |    548      9.03      6.73      1.34    1.45   0.56   1.73
+   <=1s+<=1s, 2 overhang          |    993      6.71     10.31      0.65    0.39   0.06   1.05
+   <=1s+free, 0 overhang          |   1435     20.02     22.83      0.88    0.86   0.33   1.65
+   <=1s+free, 1 overhang          |   1809     40.70     46.57      0.87    0.76   0.34   1.34
+   <=1s+free, 2 overhang          |    582     13.09     20.67      0.63    0.53   0.14   0.93
+   free+-, 0 overhang             |   1786    262.95    254.37      1.03    1.03   0.69   1.52
+   free+-, 1 overhang             |    173      9.58     15.89      0.60    0.53   0.32   0.90
+   free+free, 0 overhang          |   2869    742.65    696.24      1.07    1.10   0.68   1.54
+   free+free, 1 overhang          |   1358     77.90    105.91      0.74    0.54   0.31   0.98
+   free+free, 2 overhang          |    639     26.27     49.17      0.53    0.49   0.28   0.84
+   mixed                          |   9924    679.00    825.21      0.82    0.82   0.53   1.16
+
+== by end above/below
+   group                          |  pairs    pex fF  RWCap fF pex/RWCap  median    p10    p90
+   all covered                    |    458     16.93     24.30      0.70    0.60   0.33   1.14
+   all open                       |  17384   1498.33   1577.34      0.95    0.85   0.38   1.28
+   no real end                    |    222     14.27     13.18      1.08    0.99   0.29   1.36
+   open+covered                   |   2358     85.87    103.41      0.83    0.84   0.40   1.59
+   mixed                          |   5260    394.22    481.12      0.82    0.82   0.55   1.18
+
+Part 1b: 38977 net pairs with BOTH same-layer and inter-layer coupling in pex: pex 5954.98 fF (side 5026.26) vs RWCap 6561.61 fF (x0.91)
+
+== 1b by end crowding  (pex side+inter vs RWCap)
+   group                          |  pairs    pex fF of it side  RWCap fF pex/RWCap  median
+   -+-                            |    432     99.58      87.33     95.34      1.04    1.09
+   1-3s+-                         |     31      3.23       2.69      3.52      0.92    0.91
+   1-3s+1-3s                      |    311     20.48      15.69     24.07      0.85    0.82
+   1-3s+free                      |   1538    116.34      91.02    143.14      0.81    0.74
+   <=1s+-                         |    255     10.00       4.89      9.68      1.03    1.04
+   <=1s+1-3s                      |    831     43.88      32.27     53.41      0.82    0.83
+   <=1s+<=1s                      |   1893     57.65      29.99     66.02      0.87    0.85
+   <=1s+free                      |   2420    137.74      94.82    162.82      0.85    0.77
+   free+-                         |   5726   1106.47     949.15   1141.92      0.97    0.96
+   free+free                      |   4226    941.37     782.90    974.98      0.97    0.80
+   mixed                          |  21314   3418.22    2935.51   3886.74      0.88    0.87
+
+== 1b by end above/below  (pex side+inter vs RWCap)
+   group                          |  pairs    pex fF of it side  RWCap fF pex/RWCap  median
+   all covered                    |    933     74.44      62.27     91.55      0.81    0.81
+   all open                       |  20080   2902.44    2400.54   3112.48      0.93    0.88
+   no real end                    |    432     99.58      87.33     95.34      1.04    1.09
+   open+covered                   |   2143    178.49     139.38    206.89      0.86    0.79
+   mixed                          |  15389   2700.02    2336.74   3055.36      0.88    0.88
+
+== 1b by run ends  (pex side+inter vs RWCap)
+   group                          |  pairs    pex fF of it side  RWCap fF pex/RWCap  median
+   0 overhang                     |   2203    623.81     529.73    563.63      1.11    1.09
+   0 overhang + split             |   4143   1055.60     935.40   1016.36      1.04    1.06
+   1 overhang                     |   4020    412.58     332.82    449.59      0.92    0.82
+   1 overhang + split             |   1051     96.47      72.70    121.12      0.80    0.78
+   2 overhang                     |   8034    717.25     558.52    930.89      0.77    0.75
+   mixed                          |  19526   3049.27    2597.09   3480.02      0.88    0.88
+
+== 1b by facing run  (pex side+inter vs RWCap)
+   group                          |  pairs    pex fF of it side  RWCap fF pex/RWCap  median
+   0.5-1                          |   1282     98.96      77.81    112.55      0.88    0.88
+   1-2                            |   1401    199.91     166.29    217.14      0.92    0.97
+   <0.5                           |  17722   1320.10    1000.07   1755.08      0.75    0.75
+   >=2                            |   4072   1408.84    1227.17   1292.08      1.09    1.10
+   mixed                          |  14500   2927.17    2554.93   3184.76      0.92    0.92
+
+== most under-estimated same-layer-only pairs (RWCap - pex)
+   W1276    VDD / fdct_zigzag.dct_mod.dct_block_4.dc pex 0.0715  RWCap 0.3079  (1 shape pairs)
+        0.0715 fF  >2.5x  run 1-2    2 overhang         met3 1.58x0.33@(0.94,2.40) | 4.50x0.30@(0.00,0.71)
+   W463     VDD / net5170                            pex 0.0265  RWCap 0.2237  (2 shape pairs)
+        0.0245 fF  1x     run <0.5   1 overhang         li1 0.26x1.14@(1.22,0.59) | 0.34x0.25@(1.13,1.90)
+        0.0020 fF  >2.5x  run <0.5   2 overhang         li1 4.50x0.17@(0.00,0.42) | 0.34x0.25@(1.13,1.90)
+   W521     VSS / net5213                            pex 0.0715  RWCap 0.2599  (1 shape pairs)
+        0.0715 fF  >2.5x  run 1-2    2 overhang         met3 1.58x0.33@(2.01,1.84) | 4.50x0.30@(0.00,0.15)
+   W401     _21743_ / fdct_zigzag.dct_mod.dct_block_ pex 0.2116  RWCap 0.3805  (3 shape pairs)
+        0.1282 fF  <=1.5x run 1-2    0 overhang + split met3 2.66x0.30@(0.00,1.33) | 2.89x0.30@(1.61,2.01)
+        0.0417 fF  <=1.5x run <0.5   1 overhang + split met3 2.66x0.30@(0.00,1.33) | 0.33x0.33@(1.28,2.00)
+   W403     VDD / net4908                            pex 0.0180  RWCap 0.1808  (1 shape pairs)
+        0.0180 fF  >2.5x  run <0.5   1 overhang         met3 0.40x0.33@(4.10,3.96) | 4.50x0.30@(0.00,2.27)
+   W1248    _09041_ / clknet_7_27__leaf_clk          pex 0.1124  RWCap 0.2731  (3 shape pairs)
+        0.0483 fF  1x     run <0.5   1 overhang + split met1 0.32x0.26@(0.97,1.22) | 1.43x0.14@(0.00,0.94)
+        0.0483 fF  1x     run <0.5   1 overhang + split met1 3.09x0.14@(1.29,1.28) | 0.32x0.26@(1.43,0.88)
+   W675     _26025_ / net5155                        pex 0.0459  RWCap 0.2032  (2 shape pairs)
+        0.0239 fF  <=1.5x run <0.5   0 overhang + split li1 0.17x0.30@(3.63,3.52) | 0.33x0.66@(3.11,3.56)
+        0.0221 fF  <=1.5x run <0.5   2 overhang         li1 0.40x0.24@(3.63,3.83) | 0.33x0.66@(3.11,3.56)
+   W995     VDD / net5094                            pex 0.0715  RWCap 0.2275  (1 shape pairs)
+        0.0715 fF  >2.5x  run 1-2    2 overhang         met3 1.58x0.33@(1.12,0.46) | 4.50x0.30@(0.00,2.18)
+   W403     VDD / VSS                                pex 0.0145  RWCap 0.1672  (1 shape pairs)
+        0.0145 fF  >2.5x  run <0.5   0 overhang         li1 0.29x1.17@(4.06,2.87) | 0.29x0.72@(4.06,1.49)
+   W1267    _21758_ / clknet_leaf_970_clk            pex 0.0225  RWCap 0.1733  (1 shape pairs)
+        0.0225 fF  1x     run <0.5   2 overhang         li1 0.17x1.61@(2.80,0.17) | 1.22x0.23@(3.14,0.89)
+   W654     VSS / fdct_zigzag.dct_mod.dct_block_1.dc pex 0.0715  RWCap 0.2219  (1 shape pairs)
+        0.0715 fF  >2.5x  run 1-2    2 overhang         met3 1.58x0.33@(0.06,0.74) | 4.50x0.30@(0.00,2.46)
+   W644     VDD / VSS                                pex 0.0145  RWCap 0.1642  (1 shape pairs)
+        0.0145 fF  >2.5x  run <0.5   0 overhang         li1 0.29x1.17@(2.57,1.43) | 0.29x0.72@(2.57,3.26)
+   W1024    fdct_zigzag.dct_mod.dct_block_3.dct_unit pex 0.1301  RWCap 0.2767  (3 shape pairs)
+        0.0475 fF  <=1.5x run <0.5   1 overhang + split met3 4.50x0.30@(0.00,2.61) | 0.38x0.32@(1.24,3.28)
+        0.0417 fF  <=1.5x run <0.5   1 overhang + split met3 4.50x0.30@(0.00,2.61) | 0.33x0.33@(1.95,3.28)
+   W1429    clknet_leaf_1075_clk / fdct_zigzag.dct_m pex 0.1124  RWCap 0.2572  (3 shape pairs)
+        0.0483 fF  1x     run <0.5   1 overhang + split met1 0.32x0.26@(3.13,2.69) | 3.59x0.14@(0.00,3.09)
+        0.0483 fF  1x     run <0.5   1 overhang + split met1 1.05x0.14@(3.45,2.75) | 0.32x0.26@(3.59,3.03)
+   W410     VDD / net4614                            pex 0.0223  RWCap 0.1659  (1 shape pairs)
+        0.0223 fF  <=2.5x run <0.5   1 overhang         met3 0.29x0.33@(0.00,0.60) | 4.50x0.30@(0.00,1.64)
+
+Part 2: 13329 net pairs RWCap has but pex gives (almost) nothing: 272.45 fF = 2.7% of RWCap's total coupling (10102.27 fF)
+   closest shapes                     pairs  RWCap fF  % of all RWCap
+   2+ layers apart                     4352     93.01           0.92%
+   adjacent layers, no overlap         4640     89.27           0.88%
+   same layer, facing but far          3522     75.74           0.75%
+   same layer, offset / corner          795     14.10           0.14%
+   net not in pex                        10      0.27           0.00%
+   same layer, end to end                10      0.06           0.00%
+   same-layer missed, by closest distance (um): 0.5-1 23.88 fF, 1-2 20.96 fF, <0.5 7.23 fF, >=2 37.84 fF
+
+pex/RWCap < 1 = pex too low.  Part 1 compares only pairs with no inter-layer coupling in pex.

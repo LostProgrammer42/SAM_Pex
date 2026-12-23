@@ -1,0 +1,25 @@
+CapBench comparison: 1552 windows (0 failed), CAP_ENV on, INTERLAYER as in the tech file, ARM as in the tech file, DEDUP as in the tech file, HALO as in the tech file, ENDS on, END_ENV as in the tech file, END_CAPENV none, GROUND as in the tech file, tech tech_capbench_il.cfg
+pex time per window: mean 0.026 s (incl. CAP3D->DEF)
+
+B  TOTAL capacitance per net, SAMPEX vs RWCap (V1 = same-layer sidewall + adjacent-layer overlap only)
+   routed  n= 15177  mean|err|   11.3%  median    7.9%  p90   25.3%  mean(signed)   -7.1%  within 5/10/20%:   33/  61/  85%
+   cell    n= 12075  mean|err|   13.4%  median   10.7%  p90   28.0%  mean(signed)   -4.9%  within 5/10/20%:   25/  47/  78%
+   supply  n=  2166  mean|err|    7.9%  median    5.8%  p90   17.6%  mean(signed)   -6.3%  within 5/10/20%:   44/  72/  93%
+   coupling only (no ground):
+   routed  n= 15177  mean|err|   12.9%  median    8.8%  p90   29.2%  mean(signed)   -9.5%  within 5/10/20%:   30/  55/  81%
+   cell    n= 12075  mean|err|   16.5%  median   12.4%  p90   36.7%  mean(signed)  -12.1%  within 5/10/20%:   22/  42/  70%
+   supply  n=  2166  mean|err|   15.6%  median   12.3%  p90   32.4%  mean(signed)  -15.4%  within 5/10/20%:   20/  41/  73%
+   ground: SAMPEX 839.217 fF = 3.89% of RWCap's totals;  RWCap's 'ground' (total - couplings, includes its box walls) 1364.839 fF = 6.33%
+
+C  same nets (routed nets with OpenRCX labels):
+   SAMPEX  n= 15177  mean|err|   11.3%  median    7.9%  p90   25.3%  mean(signed)   -7.1%  within 5/10/20%:   33/  61/  85%
+   OpenRCX n= 15177  mean|err|   38.5%  median   32.3%  p90   77.9%  mean(signed)  -16.9%  within 5/10/20%:   11/  19/  34%
+   (Raphael vs RWCap, all nets with both: n=  7752  mean|err|    0.7%  median    0.4%  p90    0.9%  mean(signed)   -0.1%  within 5/10/20%:  100/ 100/ 100%)
+
+A  COUPLING per net pair, SAMPEX vs RWCap
+   pairs in RWCap: 109126,  found by SAMPEX too: 101142,  SAMPEX only (not in RWCap): 41358
+   both, sidewall only n= 27241  mean|err|   28.4%  median   18.8%  p90   70.5%  mean(signed)  -12.0%  within 5/10/20%:   16/  31/  52%
+   both, inter-layer   n= 73901  mean|err|   24.7%  median   17.0%  p90   56.7%  mean(signed)   +7.6%  within 5/10/20%:   18/  33/  56%
+   both, any           n=101142  mean|err|   25.7%  median   17.5%  p90   60.8%  mean(signed)   +2.3%  within 5/10/20%:   17/  32/  55%
+   SAMPEX total coupling: sidewall 7844.498 fF, inter-layer 2158.387 fF;  RWCap total 10102.270 fF
+   share of RWCap's total coupling in pairs SAMPEX finds: 98.3%

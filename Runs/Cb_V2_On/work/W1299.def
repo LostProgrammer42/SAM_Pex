@@ -1,0 +1,35 @@
+VERSION 5.7 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN W1299 ;
+UNITS DISTANCE MICRONS 10000 ;
+DIEAREA ( -4500 -4500 ) ( 49500 49500 ) ;
+
+SPECIALNETS 8 ;
+   - VDD
+      + ROUTED li1 590 ( 3740 295 ) ( 6340 295 )
+      NEW li1 590 ( 33590 295 ) ( 35690 295 )
+      NEW li1 1700 ( 0 1440 ) ( 45000 1440 )
+      NEW met1 3840 ( 0 1920 ) ( 45000 1920 ) ;
+   - VSS
+      + ROUTED li1 1700 ( 0 28640 ) ( 45000 28640 )
+      NEW met1 4800 ( 0 28640 ) ( 45000 28640 ) ;
+   - _02286_
+      + ROUTED met3 3000 ( 0 38840 ) ( 45000 38840 ) ;
+   - _05875_
+      + ROUTED met1 600 ( 21690 39540 ) ( 24890 39540 )
+      NEW met1 1400 ( 21690 40540 ) ( 45000 40540 )
+      NEW met1 600 ( 21690 41540 ) ( 24890 41540 )
+      NEW met2 2600 ( 23290 38940 ) ( 23290 42140 )
+      NEW met2 1400 ( 23290 42140 ) ( 23290 45000 ) ;
+   - _17250_
+      + ROUTED met2 1400 ( 9490 0 ) ( 9490 45000 ) ;
+   - fdct_zigzag.dct_mod.dct_block_1.dct_unit_7.coef10
+      + ROUTED met2 1400 ( 18690 0 ) ( 18690 45000 ) ;
+   - fdct_zigzag.dct_mod.dct_block_3.dct_unit_5.coef9
+      + ROUTED met1 1400 ( 0 16740 ) ( 45000 16740 ) ;
+   - net5055
+      + ROUTED met2 1400 ( 4890 0 ) ( 4890 45000 ) ;
+END SPECIALNETS
+
+END DESIGN

@@ -1,0 +1,130 @@
+1552 windows.  RWCap total coupling 10102.27 fF; missed by pex (< 1% of RWCap's value): 272.46 fF = 2.70%
+
+   kind                                      pairs  RWCap fF % of all  fF in pairs >0.01
+   same layer, facing                         5537    123.57    1.22%             114.07
+   adjacent layers, no overlap                3909     73.47    0.73%              67.10
+   2+ layers apart                            2353     43.23    0.43%              38.43
+   same layer, tip/diagonal/corner            1523     31.91    0.32%              29.45
+   net not in pex                               10      0.27    0.00%               0.25
+
+== same layer, facing
+   met3, gap <2, run fully blocked                         466 pairs    18.17 fF ( 0.18%)  in pairs >0.01:   18.15
+   met3, gap <3, run fully blocked                         365 pairs    13.28 fF ( 0.13%)  in pairs >0.01:   13.25
+   li1, gap <1, run fully blocked                         1547 pairs    12.68 fF ( 0.13%)  in pairs >0.01:    7.10
+   met2, gap <1, run fully blocked                         556 pairs    12.68 fF ( 0.13%)  in pairs >0.01:   12.34
+   met3, gap <3, open gap                                   92 pairs    10.49 fF ( 0.10%)  in pairs >0.01:   10.49
+   met2, gap <2, run fully blocked                         666 pairs    10.33 fF ( 0.10%)  in pairs >0.01:    9.11
+   met1, gap <2, run fully blocked                         300 pairs     7.12 fF ( 0.07%)  in pairs >0.01:    6.83
+   met1, gap <1, run fully blocked                         233 pairs     6.04 fF ( 0.06%)  in pairs >0.01:    5.92
+   met3, gap >=3, run fully blocked                        179 pairs     4.56 fF ( 0.05%)  in pairs >0.01:    4.51
+   met3, gap <3, run partly blocked                         50 pairs     3.91 fF ( 0.04%)  in pairs >0.01:    3.91
+   met3, gap >=3, open gap                                  37 pairs     3.34 fF ( 0.03%)  in pairs >0.01:    3.34
+   met1, gap <3, run fully blocked                          96 pairs     3.24 fF ( 0.03%)  in pairs >0.01:    3.21
+   met1, gap <0.5, run fully blocked                       159 pairs     3.21 fF ( 0.03%)  in pairs >0.01:    3.14
+   li1, gap <2, run fully blocked                          260 pairs     2.89 fF ( 0.03%)  in pairs >0.01:    2.37
+   met2, gap <3, run fully blocked                         190 pairs     2.48 fF ( 0.02%)  in pairs >0.01:    1.91
+   met1, gap <3, open gap                                   18 pairs     1.97 fF ( 0.02%)  in pairs >0.01:    1.97
+   met2, gap <3, open gap                                   84 pairs     1.82 fF ( 0.02%)  in pairs >0.01:    1.73
+   met1, gap <3, run partly blocked                         23 pairs     1.17 fF ( 0.01%)  in pairs >0.01:    1.16
+   met3, gap >=3, run partly blocked                        16 pairs     1.13 fF ( 0.01%)  in pairs >0.01:    1.13
+   met2, gap >=3, run fully blocked                         83 pairs     0.92 fF ( 0.01%)  in pairs >0.01:    0.58
+   met2, gap <3, run partly blocked                         47 pairs     0.79 fF ( 0.01%)  in pairs >0.01:    0.73
+   li1, gap <1, run partly blocked                          14 pairs     0.70 fF ( 0.01%)  in pairs >0.01:    0.70
+   met2, gap >=3, run partly blocked                        10 pairs     0.14 fF ( 0.00%)  in pairs >0.01:    0.11
+   met2, gap >=3, open gap                                  12 pairs     0.14 fF ( 0.00%)  in pairs >0.01:    0.09
+   li1, gap <3, run fully blocked                            7 pairs     0.14 fF ( 0.00%)  in pairs >0.01:    0.12
+   (5 more groups)                                          27 pairs     0.25 fF
+      e.g. W993    net4705                      / net4954                      RWCap 0.1699 fF  (met3, gap <3, open gap)
+      e.g. W926    fdct_zigzag.dct_mod.dct_bloc / fdct_zigzag.dct_mod.dct_bloc RWCap 0.1681 fF  (met3, gap <3, open gap)
+      e.g. W400    _21743_                      / fdct_zigzag.zigzag_mod.sresu RWCap 0.1652 fF  (met3, gap <3, open gap)
+      e.g. W1105   _02315_                      / net5045                      RWCap 0.1620 fF  (met3, gap <3, open gap)
+
+== adjacent layers, no overlap
+   met2-met3, side offset, lateral <0.3                    728 pairs    20.10 fF ( 0.20%)  in pairs >0.01:   19.93
+   met2-met3, side offset, lateral >=1                     462 pairs     7.79 fF ( 0.08%)  in pairs >0.01:    6.81
+   met1-met2, side offset, lateral <0.3                    365 pairs     5.59 fF ( 0.06%)  in pairs >0.01:    4.76
+   met2-met3, side offset, lateral <1                      244 pairs     5.46 fF ( 0.05%)  in pairs >0.01:    5.28
+   li1-met1, side offset, lateral <0.3                     382 pairs     5.43 fF ( 0.05%)  in pairs >0.01:    4.34
+   li1-met1, side offset, lateral <0.6                     244 pairs     4.07 fF ( 0.04%)  in pairs >0.01:    3.67
+   met2-met3, side offset, lateral <0.6                    145 pairs     3.69 fF ( 0.04%)  in pairs >0.01:    3.55
+   li1-met1, side offset, lateral <0.1                     137 pairs     3.17 fF ( 0.03%)  in pairs >0.01:    3.02
+   met1-met2, side offset, lateral <0.6                    169 pairs     2.94 fF ( 0.03%)  in pairs >0.01:    2.66
+   li1-met1, side offset, lateral >=1                      142 pairs     2.89 fF ( 0.03%)  in pairs >0.01:    2.66
+   li1-met1, side offset, lateral <1                       175 pairs     2.70 fF ( 0.03%)  in pairs >0.01:    2.40
+   met1-met2, side offset, lateral <1                      200 pairs     2.63 fF ( 0.03%)  in pairs >0.01:    2.19
+   met1-met2, side offset, lateral >=1                     199 pairs     2.53 fF ( 0.03%)  in pairs >0.01:    1.98
+   met1-met2, side offset, lateral <0.1                     65 pairs     1.16 fF ( 0.01%)  in pairs >0.01:    1.10
+   li1-met1, diagonal, lateral <0.6                         53 pairs     0.71 fF ( 0.01%)  in pairs >0.01:    0.59
+   li1-met1, diagonal, lateral <1                           51 pairs     0.59 fF ( 0.01%)  in pairs >0.01:    0.45
+   li1-met1, diagonal, lateral <0.3                         40 pairs     0.52 fF ( 0.01%)  in pairs >0.01:    0.42
+   li1-met1, diagonal, lateral >=1                          35 pairs     0.44 fF ( 0.00%)  in pairs >0.01:    0.32
+   met1-met2, diagonal, lateral >=1                         17 pairs     0.26 fF ( 0.00%)  in pairs >0.01:    0.24
+   met1-met2, diagonal, lateral <0.3                        13 pairs     0.18 fF ( 0.00%)  in pairs >0.01:    0.16
+   met1-met2, diagonal, lateral <1                          11 pairs     0.13 fF ( 0.00%)  in pairs >0.01:    0.11
+   met1-met2, diagonal, lateral <0.6                         7 pairs     0.12 fF ( 0.00%)  in pairs >0.01:    0.10
+   met2-met3, diagonal, lateral >=1                         11 pairs     0.11 fF ( 0.00%)  in pairs >0.01:    0.08
+   li1-met1, diagonal, lateral <0.1                          5 pairs     0.10 fF ( 0.00%)  in pairs >0.01:    0.08
+   met2-met3, diagonal, lateral <1                           5 pairs     0.09 fF ( 0.00%)  in pairs >0.01:    0.08
+   (2 more groups)                                           4 pairs     0.09 fF
+      e.g. W68     net2562                      / net2740                      RWCap 0.1311 fF  (met2-met3, side offset, lateral <0.6)
+      e.g. W1263   VSS                          / _02290_                      RWCap 0.1290 fF  (met1-met2, side offset, lateral <0.6)
+      e.g. W1113   _01995_                      / net5194                      RWCap 0.1253 fF  (met2-met3, side offset, lateral >=1)
+      e.g. W1466   VDD                          / fdct_zigzag.dct_mod.dct_bloc RWCap 0.1209 fF  (li1-met1, side offset, lateral <0.3)
+
+== 2+ layers apart
+   met1-met3, no overlap, lateral <1                       641 pairs    17.13 fF ( 0.17%)  in pairs >0.01:   16.73
+   met1-met3, no overlap, lateral <2                       399 pairs     8.33 fF ( 0.08%)  in pairs >0.01:    7.67
+   met1-met3, overlapping, in-between open                 451 pairs     7.60 fF ( 0.08%)  in pairs >0.01:    6.69
+   met1-met3, no overlap, lateral <0.3                     272 pairs     4.06 fF ( 0.04%)  in pairs >0.01:    3.49
+   met1-met3, no overlap, lateral >=2                      125 pairs     1.83 fF ( 0.02%)  in pairs >0.01:    1.49
+   met1-met3, overlapping, in-between part                 138 pairs     1.70 fF ( 0.02%)  in pairs >0.01:    1.26
+   li1-met2, overlapping, in-between open                  144 pairs     1.35 fF ( 0.01%)  in pairs >0.01:    0.73
+   li1-met2, no overlap, lateral <0.3                       46 pairs     0.32 fF ( 0.00%)  in pairs >0.01:    0.09
+   li1-met2, no overlap, lateral <1                         42 pairs     0.28 fF ( 0.00%)  in pairs >0.01:    0.08
+   li1-met3, overlapping, in-between open                   24 pairs     0.18 fF ( 0.00%)  in pairs >0.01:    0.05
+   li1-met2, overlapping, in-between part                   22 pairs     0.14 fF ( 0.00%)  in pairs >0.01:    0.02
+   li1-met2, no overlap, lateral <2                         17 pairs     0.12 fF ( 0.00%)  in pairs >0.01:    0.03
+   li1-met2, no overlap, lateral >=2                         6 pairs     0.05 fF ( 0.00%)  in pairs >0.01:    0.03
+   li1-met3, no overlap, lateral <2                          9 pairs     0.05 fF ( 0.00%)  in pairs >0.01:    0.02
+   li1-met3, no overlap, lateral >=2                         4 pairs     0.03 fF ( 0.00%)  in pairs >0.01:    0.02
+   li1-met3, no overlap, lateral <0.3                        4 pairs     0.03 fF ( 0.00%)  in pairs >0.01:    0.00
+   li1-met3, overlapping, in-between part                    3 pairs     0.02 fF ( 0.00%)  in pairs >0.01:    0.01
+   met1-met3, overlapping, in-between covered                1 pairs     0.02 fF ( 0.00%)  in pairs >0.01:    0.02
+   li1-met3, no overlap, lateral <1                          3 pairs     0.01 fF ( 0.00%)  in pairs >0.01:    0.00
+   li1-met2, overlapping, in-between covered                 2 pairs     0.00 fF ( 0.00%)  in pairs >0.01:    0.00
+      e.g. W1344   VDD                          / net5294                      RWCap 0.1349 fF  (met1-met3, no overlap, lateral <1)
+      e.g. W656    VDD                          / net5160                      RWCap 0.1329 fF  (met1-met3, no overlap, lateral <1)
+      e.g. W439    VDD                          / net3181                      RWCap 0.1276 fF  (met1-met3, no overlap, lateral <1)
+      e.g. W1382   VDD                          / fdct_zigzag.dct_mod.dct_bloc RWCap 0.1226 fF  (met1-met3, no overlap, lateral <1)
+
+== same layer, tip/diagonal/corner
+   met1, <0.3                                              114 pairs     5.81 fF ( 0.06%)  in pairs >0.01:    5.81
+   li1, <0.6                                               398 pairs     5.40 fF ( 0.05%)  in pairs >0.01:    4.31
+   li1, <0.3                                               183 pairs     3.46 fF ( 0.03%)  in pairs >0.01:    3.28
+   met1, <1                                                121 pairs     2.51 fF ( 0.02%)  in pairs >0.01:    2.40
+   met1, <0.6                                               97 pairs     2.31 fF ( 0.02%)  in pairs >0.01:    2.26
+   met2, <1                                                 92 pairs     2.05 fF ( 0.02%)  in pairs >0.01:    1.98
+   li1, <1                                                 169 pairs     1.66 fF ( 0.02%)  in pairs >0.01:    1.16
+   met2, <0.6                                               34 pairs     1.55 fF ( 0.02%)  in pairs >0.01:    1.55
+   met2, <0.3                                               28 pairs     1.43 fF ( 0.01%)  in pairs >0.01:    1.43
+   met2, <2                                                 62 pairs     1.40 fF ( 0.01%)  in pairs >0.01:    1.37
+   li1, <2                                                  72 pairs     1.28 fF ( 0.01%)  in pairs >0.01:    1.18
+   met1, <2                                                 79 pairs     1.17 fF ( 0.01%)  in pairs >0.01:    1.00
+   met2, >=2                                                25 pairs     0.42 fF ( 0.00%)  in pairs >0.01:    0.35
+   met3, <1                                                  6 pairs     0.42 fF ( 0.00%)  in pairs >0.01:    0.42
+   met3, >=2                                                10 pairs     0.26 fF ( 0.00%)  in pairs >0.01:    0.25
+   met3, <0.6                                                3 pairs     0.24 fF ( 0.00%)  in pairs >0.01:    0.24
+   met1, >=2                                                15 pairs     0.21 fF ( 0.00%)  in pairs >0.01:    0.14
+   met3, <2                                                  6 pairs     0.19 fF ( 0.00%)  in pairs >0.01:    0.19
+   li1, >=2                                                  9 pairs     0.15 fF ( 0.00%)  in pairs >0.01:    0.13
+      e.g. W1502   net5306                      / net5364                      RWCap 0.1607 fF  (met2, <0.6)
+      e.g. W938    _08076_                      / fdct_zigzag.dct_mod.dct_bloc RWCap 0.1173 fF  (met1, <0.3)
+      e.g. W1079   _38970_                      / _38971_                      RWCap 0.1125 fF  (met1, <0.3)
+      e.g. W452    _30827_                      / _30839_                      RWCap 0.1107 fF  (met1, <0.3)
+
+== net not in pex
+                                                            10 pairs     0.27 fF ( 0.00%)  in pairs >0.01:    0.25
+      e.g. W787    Net.6                        / VSS                          RWCap 0.0661 fF  ()
+      e.g. W1448   Net.10                       / VDD                          RWCap 0.0659 fF  ()
+      e.g. W787    Net.1                        / Net.6                        RWCap 0.0568 fF  ()
+      e.g. W1448   Net.1                        / Net.10                       RWCap 0.0567 fF  ()

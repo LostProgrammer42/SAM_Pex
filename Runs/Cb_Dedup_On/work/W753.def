@@ -1,0 +1,32 @@
+VERSION 5.7 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN W753 ;
+UNITS DISTANCE MICRONS 10000 ;
+DIEAREA ( -4500 -4500 ) ( 49500 49500 ) ;
+
+SPECIALNETS 10 ;
+   - Net.1
+      + ROUTED met1 2240 ( 0 1120 ) ( 45000 1120 ) ;
+   - Net.2
+      + ROUTED met2 1690 ( 5080 845 ) ( 20480 845 ) ;
+   - VSS
+      + ROUTED li1 1700 ( 0 27040 ) ( 45000 27040 )
+      NEW met1 4800 ( 0 27040 ) ( 45000 27040 ) ;
+   - clknet_7_96__leaf_clk
+      + ROUTED met2 1400 ( 1280 0 ) ( 1280 45000 ) ;
+   - net3849
+      + ROUTED met3 2460 ( 0 43770 ) ( 45000 43770 ) ;
+   - net3864
+      + ROUTED met3 3000 ( 0 37240 ) ( 45000 37240 ) ;
+   - net3865
+      + ROUTED met3 3000 ( 0 16840 ) ( 45000 16840 ) ;
+   - net3894
+      + ROUTED met1 1400 ( 0 8340 ) ( 45000 8340 ) ;
+   - net3998
+      + ROUTED met1 1400 ( 0 21940 ) ( 45000 21940 ) ;
+   - net5024
+      + ROUTED met2 1400 ( 38080 0 ) ( 38080 45000 ) ;
+END SPECIALNETS
+
+END DESIGN
