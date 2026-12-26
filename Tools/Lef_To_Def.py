@@ -2,7 +2,7 @@
 """SAMPEX post-route mode: turn a routed DEF + the cell LEFs into the DEF pex reads (same rectangle format as
 Cap3d_To_Def.py), so pex sees what OpenRCX sees: the router's wires plus each cell's LEF view.
 
-    python3 Lef_To_Def.py window.def tech.lef cells.lef out.def
+    python3 Lef_To_Def.py window.def tech.lef cells.lef out.def [--vias]
 
 What goes in:
   - routed wires (NETS): each path segment as a rectangle of the layer's default width (or the path's own width),
@@ -14,9 +14,22 @@ What goes in:
     -> one net per instance, "<instance>/OBS"
   - everything clipped to the DEF's DIEAREA; only li1 / met1..met5 (no cuts, no wells)
 LEF does not give the cell-internal nets (CAP3D's Net.1, Net.2, ...), so their metal is the OBS approximation.
+
+Also written: a pins file out.def.pins for pex --pins (SPEF output): each connected cell pin's LEF shapes and
+direction, the DEF's PINS as ports, cell-local nets (LOCAL: <instance>/OBS, unconnected <instance>/<pin>) and the
+supply nets (SUPPLY).
+
+--vias (for SPEF): the DEF's route vias are written too, from the DEF VIAS or the tech LEF: their metal pads as metal
+of the net, and each cut as a DEF via (pads = the cut, so pex joins the layers through CUT_R and gives the cut no
+capacitance of its own); the DEF's PINS shapes are added as metal of their nets.  Without --vias the output is as
+before: there the via pads are not metal, so --vias changes the capacitance a little (the pads now couple).
 """
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import Gds_To_Def     # its full DEF reader (vias, PINS, USE) and tech LEF via reader
 
 METALS = ("li1", "met1", "met2", "met3", "met4", "met5")
 
@@ -85,7 +98,9 @@ def orient(x, y, w, h, o):
     raise SystemExit(f"cell orientation {o} not supported")
 
 
-def read_def(path):
+def read_def(path, via_layers=None):
+    """via_layers: {via name: metal layers it joins}; a path continues on the via's other layer after a via"""
+    via_layers = via_layers or {}
     txt = open(path).read()
     dbu = int(re.search(r"UNITS DISTANCE MICRONS (\d+)", txt).group(1))
     d = re.search(r"DIEAREA \( (-?\d+) (-?\d+) \) \( (-?\d+) (-?\d+) \)", txt)
@@ -128,7 +143,12 @@ def read_def(path):
                     elif t[k] == "+":
                         break
                     else:
-                        k += 1      # a via name: no metal of its own here (pex has no via bodies)
+                        # a via name (its metal is added only with --vias): the path goes on on the via's other layer
+                        other = [m for m in via_layers.get(t[k], ()) if m != lay]
+                        if other and pts:
+                            paths.append((lay, width, pts))
+                            lay, width, pts = other[0], None, [pts[-1]]
+                        k += 1
                 paths.append((lay, width, pts))
             out.append((name, conns, paths))
         return out
@@ -136,18 +156,33 @@ def read_def(path):
     return dbu, die, comps, nets_of("SPECIALNETS"), nets_of("NETS")
 
 
-def convert(defpath, techpath, cellpath, out):
+def read_directions(path):
+    """{(macro, pin): I | O | B} from the cell LEF"""
+    return Gds_To_Def.read_cell_lef([path])
+
+
+def convert(defpath, techpath, cellpath, out, vias=False):
     tw = read_tech(techpath)
     cells = read_cells(cellpath)
-    dbu, die, comps, special, nets = read_def(defpath)
+    full = Gds_To_Def.read_def(defpath)           # the full DEF reading: vias, ports (PINS)
+    _, lef_vias = Gds_To_Def.read_tech_lef(techpath)
+    via_layers = {}
+    for table in (lef_vias, full["via_rules"], full["vias"]):
+        for name, rects in table.items():
+            if rects:
+                via_layers[name] = [vl for vl, *_ in rects if vl in METALS]
+    dbu, die, comps, special, nets = read_def(defpath, via_layers)
     X1, Y1, X2, Y2 = die
     shapes = {}                                   # net -> [(layer, x1, y1, x2, y2)]
+    cuts = []                                     # --vias: (net, cut, lower, upper, x1, y1, x2, y2)
 
     def add(net, lay, x1, y1, x2, y2):
         x1, x2 = sorted((x1, x2)); y1, y2 = sorted((y1, y2))
         x1, y1, x2, y2 = max(x1, X1), max(y1, Y1), min(x2, X2), min(y2, Y2)
         if x2 - x1 > 1e-6 and y2 - y1 > 1e-6:
             shapes.setdefault(net, []).append((lay, x1, y1, x2, y2))
+            return (lay, (x1, y1, x2, y2))
+        return None
 
     def wire(net, lay, width, pts, ext):
         if lay not in METALS:
@@ -172,6 +207,39 @@ def convert(defpath, techpath, cellpath, out):
                 pinnet[(inst, pin)] = name
     power = {"POWER": "VDD", "GROUND": "VSS"}
     missing = set()
+    dirs = read_directions(cellpath)
+    pins, local = [], set()
+    supply = {"VDD", "VSS"} | {name for name, _, _ in special}
+    ports = []
+    if vias:
+        order = {m: k for k, m in enumerate(METALS)}
+        for net in full["nets"]:
+            for lay, width, steps in net["paths"]:
+                for st in steps:
+                    if st[0] != "via":
+                        continue
+                    name, at = st[1], st[2]
+                    vshapes = full["vias"].get(name) or lef_vias.get(name) or full["via_rules"].get(name)
+                    if vshapes is None:
+                        print(f"warning: via {name} is neither in the DEF VIAS nor in the tech LEF", file=sys.stderr); continue
+                    mets = sorted({vl for vl, *_ in vshapes if vl in METALS}, key=order.get)
+                    for vl, a1, b1, a2, b2 in vshapes:
+                        if vl in METALS:
+                            add(net["name"], vl, at[0] + a1, at[1] + b1, at[0] + a2, at[1] + b2)
+                        elif len(mets) == 2:
+                            cuts.append((net["name"], vl, mets[0], mets[1], at[0] + a1, at[1] + b1, at[0] + a2, at[1] + b2))
+        for pin in full["pins"]:
+            for lay, a1, b1, a2, b2 in pin["rects"]:
+                if lay in METALS:
+                    add(pin["net"], lay, a1, b1, a2, b2)
+    for pin in full["pins"]:
+        rects = []
+        for lay, a1, b1, a2, b2 in pin["rects"]:
+            a1, b1, a2, b2 = max(a1, X1), max(b1, Y1), min(a2, X2), min(b2, Y2)
+            if lay in METALS and a2 > a1 and b2 > b1:
+                rects.append((lay, (a1, b1, a2, b2)))
+        if rects:
+            ports.append((pin["name"], pin["net"], pin["dir"], rects))
     for inst, (macro, x0, y0, o) in comps.items():
         c = cells.get(macro)
         if c is None:
@@ -181,21 +249,43 @@ def convert(defpath, techpath, cellpath, out):
         def place(net, r):
             lay, a, b, cc, d = r
             p1, p2 = orient(a, b, w, h, o), orient(cc, d, w, h, o)
-            add(net, lay, x0 + p1[0], y0 + p1[1], x0 + p2[0], y0 + p2[1])
+            return add(net, lay, x0 + p1[0], y0 + p1[1], x0 + p2[0], y0 + p2[1])
 
         for pin, (use, rects) in c["pins"].items():
             net = pinnet.get((inst, pin)) or power.get(use) or f"{inst}/{pin}"
-            for r in rects:
-                place(net, r)
+            if use in power:
+                supply.add(net)
+            elif net == f"{inst}/{pin}":
+                local.add(net)
+            kept = [k for k in (place(net, r) for r in rects) if k]
+            if (inst, pin) in pinnet and kept:
+                pins.append((inst, pin, net, dirs.get((macro, pin), "B"), macro, kept))
         for r in c["obs"]:
             place(f"{inst}/OBS", r)
+        if c["obs"]:
+            local.add(f"{inst}/OBS")
     if missing:
         print(f"warning: {len(missing)} cell types not in the cell LEF: {sorted(missing)[:5]}", file=sys.stderr)
     D = 1000 if dbu <= 1000 else dbu
     i = lambda v: int(round(v * D))
+    via_defs, vias_of = {}, {}
+    for net, cut, lo, hi, a1, b1, a2, b2 in cuts:
+        if a1 < X1 or b1 < Y1 or a2 > X2 or b2 > Y2:
+            continue                              # a cut not wholly inside the window is left out
+        w_, h_ = i(a2) - i(a1), i(b2) - i(b1)
+        name = f"{cut}_{lo}_{hi}_{w_}x{h_}"
+        via_defs[name] = (cut, lo, hi, w_, h_)
+        vias_of.setdefault(net, []).append(f"{lo} 0 ( {i(a1)} {i(b1)} ) {name}")
     with open(out, "w") as f:
         f.write(f"VERSION 5.7 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN lefmode ;\nUNITS DISTANCE MICRONS {D} ;\n"
                 f"DIEAREA ( {i(X1)} {i(Y1)} ) ( {i(X2)} {i(Y2)} ) ;\n\n")
+        if via_defs:
+            f.write(f"VIAS {len(via_defs)} ;\n")
+            for name, (cut, lo, hi, w_, h_) in sorted(via_defs.items()):
+                f.write(f"   - {name}\n" + "".join(f"      + RECT {lay} ( 0 0 ) ( {w_} {h_} )\n" for lay in (lo, cut, hi)) + "   ;\n")
+            f.write("END VIAS\n\n")
+        for net in vias_of:
+            shapes.setdefault(net, [])
         f.write(f"SPECIALNETS {len(shapes)} ;\n")
         for net, rs in shapes.items():
             segs = []
@@ -205,13 +295,19 @@ def convert(defpath, techpath, cellpath, out):
                     segs.append(f"{lay} {i(dy)} ( {i(x1)} {i((y1 + y2) / 2)} ) ( {i(x2)} {i((y1 + y2) / 2)} )")
                 else:
                     segs.append(f"{lay} {i(dx)} ( {i((x1 + x2) / 2)} {i(y1)} ) ( {i((x1 + x2) / 2)} {i(y2)} )")
+            segs += vias_of.get(net, [])
             f.write(f"   - {net}\n      + ROUTED " + "\n      NEW ".join(segs) + " ;\n")
         f.write("END SPECIALNETS\n\nEND DESIGN\n")
+    G = Gds_To_Def.G
+    g = lambda r: tuple(int(round(v * G)) for v in r)
+    Gds_To_Def.write_pins(out + ".pins", [(a, b, c, d, e, [(l, g(r)) for l, r in rs]) for a, b, c, d, e, rs in pins],
+                          [(a, b, c, [(l, g(r)) for l, r in rs]) for a, b, c, rs in ports], local - supply, supply)
     return len(shapes), sum(len(v) for v in shapes.values())
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 5:
+    args = [x for x in sys.argv[1:] if x != "--vias"]
+    if len(args) != 4:
         sys.exit(__doc__)
-    n, s = convert(*sys.argv[1:])
-    print(f"wrote {sys.argv[4]}: {n} nets, {s} shapes")
+    n, s = convert(*args, vias="--vias" in sys.argv[1:])
+    print(f"wrote {args[3]}: {n} nets, {s} shapes; and {args[3]}.pins")

@@ -12,6 +12,7 @@
 #include "GroundV3.cpp"       // ground (substrate) capacitance
 #include "Ends.cpp"           // extra coupling at the ends of same-layer facing stretches
 #include "RCNet.cpp"          // resistor network with the coupling capacitors on it
+#include "Spef.cpp"           // cell pins on the network, ground on the nodes, SPEF output
 
 #include <chrono>
 #include <functional>
@@ -255,6 +256,7 @@ inline double capEnvSidewall(const Tech& tech, const vector<Shape>& shapes, cons
 inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const vector<Shape>& shapes, int idxA, int idxB,
                        const ShapeFinder& findNearby, vector<ShapePair>* records = nullptr) {
     if (shapes[idxA].net == shapes[idxB].net) return;   // a net does not couple to itself (the table path below must not either)
+    if (shapes[idxA].insideOwnWire || shapes[idxB].insideOwnWire) return;   // a pad inside its own wire: its metal is the wire's
     PairGeometry geom;
     Coupling beforeBlocking = basicPairCoupling(tech, shapes[idxA], shapes[idxB], &geom);
     if (tech.interlayerOn && interlayerTables.loaded && abs(shapes[idxA].layer - shapes[idxB].layer) == 1) {
@@ -385,8 +387,8 @@ CouplingMap extractWithQuadTrees(const Tech& tech, const vector<Shape>& shapes, 
     vector<ShapePair> localRecords;
     vector<ShapePair>* pairRecords = records ? records : &localRecords;   // the duplicate check needs every pair record
     int layerCount = (int)trees.size();
-    ShapeFinder findNearby = [&](int layer, const Rect& region, const function<void(int)>& visit) {
-        trees[layer].query(region, visit);
+    ShapeFinder findNearby = [&](int layer, const Rect& region, const function<void(int)>& visit) {   // a pad inside its own wire is not there for capacitance
+        trees[layer].query(region, [&](int shapeId) { if (!shapes[shapeId].insideOwnWire) visit(shapeId); });
     };
     vector<int> candidates;
     for (const Shape& shape : shapes) {
@@ -417,7 +419,7 @@ CouplingMap extractBruteForce(const Tech& tech, const vector<Shape>& shapes) {
     vector<ShapePair> pairRecords;
     ShapeFinder findNearby = [&](int layer, const Rect& region, const function<void(int)>& visit) {
         for (const Shape& shape : shapes)
-            if (shape.layer == layer && rectsTouch(shape.box, region)) visit(shape.id);
+            if (shape.layer == layer && !shape.insideOwnWire && rectsTouch(shape.box, region)) visit(shape.id);
     };
     for (size_t idxA = 0; idxA < shapes.size(); ++idxA)
         for (size_t idxB = idxA + 1; idxB < shapes.size(); ++idxB) {
@@ -564,7 +566,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
     "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] "
-    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off]\n";
+    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef]\n";
 
 // The on/off options and the Tech switch each one sets.
 struct OnOffOption {
@@ -577,7 +579,7 @@ static const OnOffOption ON_OFF_OPTIONS[] = {
     {"ground-mirror", &Tech::groundMirror}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
 };
 // The options that take another kind of value.
-static const char* VALUE_OPTIONS[] = {"model", "min-run", "halo", "end-capenv"};
+static const char* VALUE_OPTIONS[] = {"model", "min-run", "halo", "end-capenv", "pins", "spef"};
 
 struct CommandLine {
     string defPath = "test.def", techPath = "tech.cfg", outPath = "out.sampex";
@@ -787,7 +789,7 @@ static bool checkGroundAgainstBruteForce(const Tech& tech, const Design& design)
     if (tech.groundOn) {
         ShapeFinder findBrute = [&](int layer, const Rect& region, const function<void(int)>& visit) {
             for (const Shape& shape : design.shapes)
-                if (shape.layer == layer && rectsTouch(shape.box, region)) visit(shape.id);
+                if (shape.layer == layer && !shape.insideOwnWire && rectsTouch(shape.box, region)) visit(shape.id);
         };
         vector<double> groundBrute =
             computeGround(groundTables, tech.layers, design.shapes, findBrute, design.dieArea, tech.groundMirror, (int)design.netNames.size(), false);
@@ -891,6 +893,8 @@ int main(int argc, char** argv) {
     Design design;
     if (!readDesign(cmd.defPath, tech, design)) return 1;
     vector<QuadTree> trees = buildQuadTrees(design, tech);
+    int padsInsideWires = markPadsInsideWires(design, trees);
+    if (padsInsideWires > 0) printf("Via pads inside a wire of their own net (contacts; no capacitance of their own): %d\n", padsInsideWires);
 
     // extraction
     auto startTime = chrono::steady_clock::now();
@@ -901,7 +905,9 @@ int main(int argc, char** argv) {
     vector<ShapePair> pairRecords;
     CouplingMap couplings = extractWithQuadTrees(tech, design.shapes, trees, &pairRecords);
     if (tech.groundOn) {
-        ShapeFinder findNearby = [&](int layer, const Rect& region, const function<void(int)>& visit) { trees[layer].query(region, visit); };
+        ShapeFinder findNearby = [&](int layer, const Rect& region, const function<void(int)>& visit) {
+            trees[layer].query(region, [&](int shapeId) { if (!design.shapes[shapeId].insideOwnWire) visit(shapeId); });
+        };
         groundPerNet = computeGround(groundTables, tech.layers, design.shapes, findNearby, design.dieArea, tech.groundMirror,
                                      (int)design.netNames.size(), true);
     }
@@ -927,6 +933,14 @@ int main(int argc, char** argv) {
 
     printCouplingTables(tech, design, couplings, pairRecords);
     printf("\nContributing shape pairs recorded: %zu\n", pairRecords.size());
+    if (cmd.options.count("spef")) {
+        vector<PinSpot> pins;
+        set<string> localNets;
+        if (cmd.options.count("pins") && !readPinsFile(cmd.options.at("pins"), tech, pins, localNets)) return 1;
+        if (!writeSpef(cmd.options.at("spef"), design, tech, network, groundPerNet, pins, localNets)) return 1;
+    } else if (cmd.options.count("pins")) {
+        fprintf(stderr, "warning: --pins is only used with --spef\n");
+    }
     if (writeSampex(cmd.outPath, design, tech, trees, couplings, pairRecords, conn, network))
         printf("\nWrote %s\n", cmd.outPath.c_str());
     return allChecksPass ? 0 : 2;

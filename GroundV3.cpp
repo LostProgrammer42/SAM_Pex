@@ -238,7 +238,7 @@ inline vector<double> computeGround(const GroundTables& tables, const vector<Lay
         const GroundLayerModel& model = tables.byLayer[layerIdx];
         if (!model.loaded) continue;
         vector<int> shapeIds;
-        for (const Shape& shape : shapes) if (shape.layer == layerIdx && shape.box.xMax > shape.box.xMin && shape.box.yMax > shape.box.yMin) shapeIds.push_back(shape.id);
+        for (const Shape& shape : shapes) if (shape.layer == layerIdx && !shape.insideOwnWire && shape.box.xMax > shape.box.xMin && shape.box.yMax > shape.box.yMin) shapeIds.push_back(shape.id);
         // pieces: same-net shapes that touch or overlap (union-find over tree neighbours)
         unordered_map<int, int> parent;
         for (int shapeId : shapeIds) parent[shapeId] = shapeId;

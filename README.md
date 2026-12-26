@@ -74,6 +74,8 @@ Every option overrides the matching line in the tech file for this run only.
 | `--ground-mirror=on\|off` | `GROUND_MIRROR` | What the ground model assumes lies past the edge of the layout. `on` treats it as mirror images of the layout, which suits a small window cut out of a bigger chip (like CapBench). `off` treats it as empty, which suits a whole chip. |
 | `--merge=on\|off` | `MERGE_FRAGMENTS` | Merges touching fragments of the same net's wire into one shape before extraction, so a wire split into pieces is treated as one. |
 | `--min-run=<um>` | `MIN_RUN` | Facing stretches shorter than this get no resistor cuts of their own (RC network only). 0 = off. |
+| `--spef=<file>` | — | Also write the RC network as a SPEF file for timing tools (see SPEF output). Without it nothing changes. |
+| `--pins=<file>` | — | Pins file from the converters (`<out>.def.pins`): where each cell pin and port is, and which nets are not in the netlist. Only used with `--spef`. |
 
 ## Tech file (`.cfg`)
 
@@ -126,7 +128,7 @@ GROUND_MIRROR ON     # ON for windows cut from a chip, OFF for a whole chip
 
 ```
 RSHEET met1 0.125    # sheet resistance per layer, ohm/square
-CUT_R mcon 9.3       # resistance per via cut, ohm
+CUT_R mcon 9.3       # resistance per via cut, ohm (a cut layer without a CUT_R line joins its layers with 0 ohm)
 MAX_SEG_LEN 0        # if > 0, wires are cut so no resistor is longer than this
 MERGE_FRAGMENTS ON
 MIN_RUN 0.0
@@ -160,7 +162,7 @@ L=Libraries/Sky130_Fd_Sc_Hd
 
 # routed DEF + cell GDS
 python3 Tools/Gds_To_Def.py --layers Tools/Layer_Maps/Gds_Sky130.cfg --def routed.def \
-    --tech-lef $L/tech/sky130_fd_sc_hd.tlef --cells $L/cells --out full.def
+    --tech-lef $L/tech/sky130_fd_sc_hd.tlef --cells $L/cells --cell-lef $L/Cells.lef --out full.def
 # complete GDS
 python3 Tools/Gds_To_Def.py --layers Tools/Layer_Maps/Gds_Sky130.cfg --gds chip.gds --out full.def
 
@@ -173,7 +175,12 @@ label (VPWR, VGND) gets the supply net; a piece without a label is a cell-intern
 That is what LEF cannot give (`Lef_To_Def.py` lumps a cell's inside into one `<instance>/OBS` net).
 
 `--tech-lef` gives the default wire widths and the via definitions (their pads are added). `--cells` takes one
-merged library GDS, several files or a folder. In complete-GDS mode, a top-level label names its net; a net with
+merged library GDS, several files or a folder. `--cell-lef` (optional) gives the pin directions for the pins file.
+
+Every contact and via (the cells' contacts, the layout's vias, the DEF's route vias) is also written as a DEF via
+whose pads are the cut itself, so that pex joins the two layers through the cut's resistance. Such a pad lies inside
+metal that is already there, so pex gives it no capacitance of its own: the capacitance is exactly the same as
+without vias (checked on 13 CapBench windows and the test layouts). `--no-vias` writes the old metal-only DEF. In complete-GDS mode, a top-level label names its net; a net with
 only cell-pin labels is named `X<k>_<cell>/<pin>`, one with none `n<k>`. Another PDK needs its own layer map
 (`Tools/Layer_Maps/Gds_<PDK>.cfg`: metal, label and contact layer numbers, cell outline, power labels).
 
@@ -206,13 +213,47 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 - **Output:** `<out>/summary.txt`, `nets.csv` (one row per net) and `pairs.csv` (one row per net pair).
 - **Reruns:** finished windows are skipped, so delete `<out>` after changing the tech file or a table.
 
+## SPEF output (for timing)
+
+```
+python3 Tools/Gds_To_Def.py ... --cell-lef $L/Cells.lef --out full.def     # also writes full.def.pins
+./pex full.def Tables/Tech_Capbench.cfg out.sampex --pins=full.def.pins --spef=out.spef
+python3 Tools/Check_Spef.py out.spef out.sampex --pins full.def.pins      # optional self-check
+```
+
+`Lef_To_Def.py routed.def tech.lef cells.lef out.def --vias` writes a pins file too (`--vias` adds the DEF's
+route vias; without it the layers are not joined and every net is split at its vias).
+
+The file follows IEEE 1481 as OpenROAD writes it, so OpenSTA (`read_spef`), PrimeTime and Tempus read it:
+`*DESIGN_FLOW "NAME_SCOPE LOCAL" "PIN_CAP NONE"`, `*DIVIDER /`, `*DELIMITER :`, units 1 PF, 1 OHM, 1 NS; a
+`*NAME_MAP` of the nets; `*PORTS`; one `*D_NET` per net with `*CONN` (`*I inst:pin dir *C x y *D cell`,
+`*P port dir`, `*N` internal nodes), `*CAP` and `*RES`. Checked by reading a small sky130 design into OpenSTA
+(the SPEF annotates every net, and the driver sees the RC network as a pi model).
+
+What goes in:
+- **Nets:** one `*D_NET` per netlist signal net. Supply nets (VDD/VSS and the DEF's power nets) and cell-local nets
+  (cell-internal `<inst>/n<k>`, unconnected `<inst>/<pin>`, LEF `<inst>/OBS`) are not written, because they are not
+  nets of the Verilog netlist. A signal net's coupling to them becomes capacitance to ground at that node.
+- **Resistors:** pex's RC network: wire stretches (`RSHEET` × length / width) and via cuts (`CUT_R` / number of cuts).
+- **Coupling capacitors:** pex's coupling between two written nets, spread over the nodes of the facing stretch;
+  each is listed in both nets, as SPEF requires.
+- **Ground:** each net's substrate capacitance, spread over its nodes by wire length.
+- **Pins:** each cell pin is the node of its net that lies on the pin's metal, nearest its middle. Two pins on one
+  node are joined by 0.001 ohm. Net and instance names come from the DEF, so they match the Verilog netlist of the
+  same design. In complete-GDS mode the instance names are the converter's tags `X<k>_<cell>`.
+
+pex warns about nets whose pieces are not joined (a missing via or contact: CapBench's window DEFs have no vias, so
+most of their nets are split). A cut layer without a `CUT_R` line joins its two layers with no resistor, as if
+shorted. For SKY130, add the other via layers to the tech file; nominal values (check them against the PDK documents): `CUT_R via 4.5`, `CUT_R via2 3.41`,
+`CUT_R via3 3.41`, `CUT_R via4 0.38`.
+
 ## Folders
 
 | Folder | What is in it |
 |---|---|
 | (root) | C++ sources |
 | `Tables/` | The tech file `Tech_Capbench.cfg` and the tables it lists |
-| `Tools/` | `Run_Capbench.py`, `Cap3d_To_Def.py`, `Lef_To_Def.py`, `Gds_To_Def.py`, `Get_Sky130_Hd.sh`, `Spef_Lite.py` (net name helpers); `Layer_Maps/` (GDS layer numbers per PDK) |
+| `Tools/` | `Run_Capbench.py`, `Cap3d_To_Def.py`, `Lef_To_Def.py`, `Gds_To_Def.py`, `Get_Sky130_Hd.sh`, `Check_Spef.py` (SPEF self-check), `Spef_Lite.py` (net name helpers); `Layer_Maps/` (GDS layer numbers per PDK) |
 | `Visualizers/` | 2-D and 3-D viewers for `.sampex` results |
 | `Runs/` | Run results (not in git) |
 | `Libraries/` | Downloaded cell libraries (`Tools/Get_Sky130_Hd.sh`; not in git) |

@@ -54,6 +54,9 @@ struct Shape {
                                                  // for a via pad both ends are the via centre
     double width = 0;                            // um, across the direction (wires only)
     int viaIndex = -1;                            // index into Design::vias for via pads, -1 for wires
+    bool insideOwnWire = false;                  // a via pad lying entirely inside a wire of its own net on its layer (a
+                                                 // contact from a GDS layout): joins the layers and carries the via's
+                                                 // resistance, but adds no capacitance (its metal is already counted)
 
     double lineLength() const { return fabs(lineEndX - lineStartX) + fabs(lineEndY - lineStartY); }  // um, along the centreline
 };
