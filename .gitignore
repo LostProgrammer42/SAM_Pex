@@ -2,3 +2,4 @@ Runs/
 pex
 __pycache__/
 *.sampex
+Libraries/

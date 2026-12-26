@@ -42,6 +42,9 @@ def run_window(task):
     elif a.lef_mode:        # post-route mode: window DEF + cell LEFs (pins as their nets' metal, OBS) -> Lef_To_Def.py
         import Lef_To_Def
         Lef_To_Def.convert(os.path.join(d, "def", w + ".def"), a.lef_mode[0], a.lef_mode[1], df)
+    elif a.gds_mode:        # full geometry in a real flow: window DEF + cell GDS -> Gds_To_Def.py
+        import Gds_To_Def
+        Gds_To_Def.convert_routed(os.path.join(d, "def", w + ".def"), a.gds_mode[0], a.gds_mode[1], a.gds_mode[2:], df)
     else:
         Cap3d_To_Def.to_def(os.path.join(d, "cap3d", w + ".cap3d"), df, w)
     cmd = [a.pex, df, a.tech, sx, f"--cap-env={a.cap_env}"] + ([f"--interlayer={a.interlayer}"] if a.interlayer else []) + ([f"--arm={a.arm}"] if a.arm else []) + ([f"--dedup={a.dedup}"] if a.dedup else []) + ([f"--halo={a.halo}"] if a.halo else []) + ([f"--ends={a.ends}"] if a.ends else []) + ([f"--end-env={a.end_env}"] if a.end_env else []) + ([f"--ground={a.ground}"] if a.ground else []) + ([f"--ground-mirror={a.ground_mirror}"] if a.ground_mirror else []) + ([f"--end-capenv={a.end_capenv}"] if a.end_capenv else [])
@@ -126,6 +129,9 @@ if __name__ == "__main__":
                     help="run pex on CapBench's window DEF (routing only, as OpenRCX sees it) instead of the CAP3D metal")
     ap.add_argument("--lef-mode", nargs=2, metavar=("TECH_LEF", "CELL_LEF"), default=None,
                     help="post-route mode: build pex's input from the CapBench window DEF + these LEFs (Lef_To_Def.py)")
+    ap.add_argument("--gds-mode", nargs="+", metavar="FILE", default=None,
+                    help="full geometry from the window DEF + cell GDS (Gds_To_Def.py): LAYER_MAP TECH_LEF CELL_GDS "
+                         "[more cell GDS files or folders]")
     ap.add_argument("--end-env", default=None, choices=("on", "off"),
                     help="override SAMELAYER_END_ENV (v2: scale the stretch ends by their surroundings)")
     ap.add_argument("--ends", default=None, choices=("on", "off"),
@@ -145,10 +151,12 @@ if __name__ == "__main__":
     ap.add_argument("--out", default="capbench_run")
     ap.add_argument("--keep", action="store_true", help="keep the DEF and .sampex of every window in <out>/work")
     a = ap.parse_args()
+    if a.gds_mode and len(a.gds_mode) < 3:
+        ap.error("--gds-mode needs LAYER_MAP TECH_LEF CELL_GDS [...]")
     a.pex, a.tech = os.path.abspath(a.pex), os.path.abspath(a.tech)
     stem = lambda f: os.path.splitext(f)[0]
     ws = {stem(f) for f in os.listdir(os.path.join(a.dir, "labels_rwcap"))}
-    ws &= {stem(f) for f in os.listdir(os.path.join(a.dir, "def" if (a.window_def or a.lef_mode) else "cap3d"))}
+    ws &= {stem(f) for f in os.listdir(os.path.join(a.dir, "def" if (a.window_def or a.lef_mode or a.gds_mode) else "cap3d"))}
     if a.openrcx_only:
         ws &= {stem(f) for f in os.listdir(os.path.join(a.dir, "labels_openrcx"))}
     ws = sorted(ws, key=lambda x: (len(x), x))

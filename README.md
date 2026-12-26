@@ -35,6 +35,18 @@ pex is a unity build: compile only `Pex_Test.cpp`, which includes the other sour
 g++ -O2 -std=c++17 -o pex Pex_Test.cpp
 ```
 
+### Dependencies
+
+| What | Needed for | Install |
+|---|---|---|
+| g++ with C++17 | pex itself (nothing else: no libraries) | `sudo apt install build-essential` |
+| Python 3.9 or newer | The tools in `Tools/` | usually already there |
+| gdstk | Reading GDS (`Tools/Gds_To_Def.py`, `Run_Capbench.py --gds-mode`) | `pip install gdstk` |
+| git | Downloading the SKY130 cells (`Tools/Get_Sky130_Hd.sh`) | `sudo apt install git` |
+
+The other tools use only Python's standard library. The calibration (Cap_Table_Generator) has its own install
+script for FastCap2, numpy and scipy; see Calibration.
+
 ## Run
 
 ```
@@ -128,17 +140,48 @@ pex always reads DEF. Results depend on how much of the layout's metal is in it.
 
 | Mode | What is in the DEF | How to make it | Accuracy on CapBench (routed nets) |
 |---|---|---|---|
-| **Full geometry** | Every piece of metal: routing, cell pins, wiring inside the cells, VDD/VSS | From a 3-D layout: `Tools/Cap3d_To_Def.py` | 10.8% |
+| **Full geometry, complete GDS** | Every piece of metal of a finished layout; nets found from the metal and named from its labels | `Tools/Gds_To_Def.py --gds chip.gds` | — |
+| **Full geometry, routed DEF + cell GDS** | The router's wires and vias, and inside every cell its real metal: pins, internal wiring, rails | `Tools/Gds_To_Def.py --def routed.def --cells ...` | see below |
+| **Full geometry, CAP3D** | Every piece of metal of a 3-D layout (CapBench's windows) | `Tools/Cap3d_To_Def.py` | 10.8% |
 | **Post-route** | Routed DEF plus each cell's LEF view (pins and obstructions): the same input OpenRCX gets | `Tools/Lef_To_Def.py window.def tech.lef cells.lef out.def` | about 22% |
 | **Routing only** | The routed DEF as it comes from the router | No conversion | about 36% |
 
-The full-geometry figure is the current default on all windows. The post-route and routing-only figures were
-measured on the 15,177 routed nets that have OpenRCX labels, before the ground model was added.
+The CAP3D figure is the current default on all windows. The post-route and routing-only figures were measured on
+the 15,177 routed nets that have OpenRCX labels, before the ground model was added.
 
 Full geometry is the most accurate, because cell interiors couple strongly to the routing above them.
 
-**Coming later:** routed DEF plus cell GDS as input, so full-geometry extraction works directly in a normal
-design flow.
+### From GDS
+
+```
+pip install gdstk                    # reads GDS (once; see Dependencies)
+bash Tools/Get_Sky130_Hd.sh          # SKY130 HD cells (GDS, LEF, tech LEF) into Libraries/ -- about 8 MB
+L=Libraries/Sky130_Fd_Sc_Hd
+
+# routed DEF + cell GDS
+python3 Tools/Gds_To_Def.py --layers Tools/Layer_Maps/Gds_Sky130.cfg --def routed.def \
+    --tech-lef $L/tech/sky130_fd_sc_hd.tlef --cells $L/cells --out full.def
+# complete GDS
+python3 Tools/Gds_To_Def.py --layers Tools/Layer_Maps/Gds_Sky130.cfg --gds chip.gds --out full.def
+
+./pex full.def Tables/Tech_Capbench.cfg out.sampex
+```
+
+How a cell's metal gets its net: touching metal on one layer is one piece; a contact or via that overlaps metal on
+its two layers joins them. A piece with a pin label (A, Y, ...) gets the DEF net connected to that pin; a power
+label (VPWR, VGND) gets the supply net; a piece without a label is a cell-internal net, `<instance>/n1`, `n2`, ...
+That is what LEF cannot give (`Lef_To_Def.py` lumps a cell's inside into one `<instance>/OBS` net).
+
+`--tech-lef` gives the default wire widths and the via definitions (their pads are added). `--cells` takes one
+merged library GDS, several files or a folder. In complete-GDS mode, a top-level label names its net; a net with
+only cell-pin labels is named `X<k>_<cell>/<pin>`, one with none `n<k>`. Another PDK needs its own layer map
+(`Tools/Layer_Maps/Gds_<PDK>.cfg`: metal, label and contact layer numbers, cell outline, power labels).
+
+**On CapBench (50 windows, routed nets):** CAP3D geometry 10.1%, routed DEF + cell GDS 13.8%, routed DEF + cell
+LEF 13.9%. The cell metal from GDS matches CapBench's CAP3D almost exactly (routed nets and pins 99–100% of the
+area, power 99–100%), but CapBench's window DEFs leave out the vias and some pin connections, and CapBench names
+nets by what is connected inside each window. Adding back only the metal the window DEFs cannot provide gives
+11.2%. A design's own routed DEF has all of its vias and connections.
 
 ## CapBench comparison
 
@@ -155,6 +198,7 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 | `--pex`, `--tech` | pex binary and tech file (default: `../pex`, `../Tables/Tech_Capbench.cfg`) |
 | `--window-def` | Routing-only mode: run on the window's routed DEF |
 | `--lef-mode TECH_LEF CELL_LEF` | Post-route mode: routed DEF plus cell LEFs |
+| `--gds-mode LAYER_MAP TECH_LEF CELL_GDS ...` | Full geometry from the routed DEF plus cell GDS (`Gds_To_Def.py`), e.g. `--gds-mode Tools/Layer_Maps/Gds_Sky130.cfg Libraries/Sky130_Fd_Sc_Hd/tech/sky130_fd_sc_hd.tlef Libraries/Sky130_Fd_Sc_Hd/cells` |
 | `--keep` | Keep each window's DEF and `.sampex` |
 | `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror` | Passed on to pex, as in Options |
 | `--out` | Output folder |
@@ -168,12 +212,13 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 |---|---|
 | (root) | C++ sources |
 | `Tables/` | The tech file `Tech_Capbench.cfg` and the tables it lists |
-| `Tools/` | `Run_Capbench.py`, `Cap3d_To_Def.py`, `Lef_To_Def.py`, `Spef_Lite.py` (net name helpers) |
+| `Tools/` | `Run_Capbench.py`, `Cap3d_To_Def.py`, `Lef_To_Def.py`, `Gds_To_Def.py`, `Get_Sky130_Hd.sh`, `Spef_Lite.py` (net name helpers); `Layer_Maps/` (GDS layer numbers per PDK) |
 | `Visualizers/` | 2-D and 3-D viewers for `.sampex` results |
 | `Runs/` | Run results (not in git) |
+| `Libraries/` | Downloaded cell libraries (`Tools/Get_Sky130_Hd.sh`; not in git) |
 
-The table generator and calibration (`Cap_Table_Generator`) is a separate repository that sits next to this
-folder; see Calibration.
+The table generator and calibration is a separate repository, [Cap_Table_Generator](https://github.com/LostProgrammer42/Cap_Table_Generator), that sits next to
+this folder; see Calibration.
 
 ## Sources
 
@@ -197,11 +242,17 @@ calibration below.
 
 ## Calibration: tables for your own process
 
-`Cap_Table_Generator` (a separate repository) turns a description of the process stack into every table pex
-needs and a tech file, by solving small test layouts with FastCap2. This is the same job as OpenRCX's rules
-generation. No commercial solver is needed.
+[Cap_Table_Generator](https://github.com/LostProgrammer42/Cap_Table_Generator), a separate repository, turns a description of the process stack into every
+table pex needs and a tech file, by solving small test layouts with FastCap2. This is the same job as OpenRCX's
+rules generation. No commercial solver is needed.
 
-It must sit next to this folder:
+Clone both repositories into the same folder; the generator finds `SAM_PEX` next to it:
+
+```
+mkdir -p PEX_Tool && cd PEX_Tool
+git clone https://github.com/LostProgrammer42/SAM_PEX.git
+git clone https://github.com/LostProgrammer42/Cap_Table_Generator.git
+```
 
 ```
 PEX_Tool/
