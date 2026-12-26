@@ -132,6 +132,15 @@ def read_def(path, via_layers=None):
                     width = int(t[k]) / dbu; k += 1
                 pts, x, y = [], None, None
                 while k < len(t):
+                    if t[k] == "RECT" and k + 1 < len(t) and t[k + 1] == "(":
+                        # a patch RECT ( ... ) [( ... )]: not a path point (its metal is not added here)
+                        k += 1
+                        for _ in range(2):
+                            if k < len(t) and t[k] == "(":
+                                while t[k] != ")":
+                                    k += 1
+                                k += 1
+                        continue
                     if t[k] == "(":
                         xs, ys = t[k + 1], t[k + 2]
                         x = x if xs == "*" else int(xs) / dbu

@@ -76,6 +76,9 @@ Every option overrides the matching line in the tech file for this run only.
 | `--min-run=<um>` | `MIN_RUN` | Facing stretches shorter than this get no resistor cuts of their own (RC network only). 0 = off. |
 | `--spef=<file>` | — | Also write the RC network as a SPEF file for timing tools (see SPEF output). Without it nothing changes. |
 | `--pins=<file>` | — | Pins file from the converters (`<out>.def.pins`): where each cell pin and port is, and which nets are not in the netlist. Only used with `--spef`. |
+| `--far-env=on\|off` | `FAR_ENV` | Sparse layouts: far same-layer rows (past the captable's last plain row, 2 µm on CapBench) scaled by the nearest metal 1–3 layers below and 1–2 above the gap (captable `FARENV` / `FARCOVER`, from `Far_Env_Study.py`). Off by default until validated. |
+| `--skip-layer=on\|off` | `SKIPLAYER` | Sparse layouts: coupling between wires 2–3 layers apart where the layers between are empty, parallel runs and crossings (`SKIPLAYER_FILE`, from `Skip_Layer_Study.py`). Off by default until validated. |
+| `--check=on\|off` | — | `off` skips the brute-force double checks (every shape against every other). Needed for a whole chip; the results are the same. |
 
 ## Tech file (`.cfg`)
 
@@ -99,6 +102,7 @@ FRINGE_FACTOR 1.0    # fringe multiplier for the analytic model
 COUPLING_MODEL TABLE                  # TABLE or ANALYTIC
 CAPTABLE_FILE Captable_Capbench.cfg   # per-um coupling by layer, width and spacing
 HALO 2.0                              # neighbour search distance
+HALO met3 6                           # optional: one layer's own reach (its captable rows must reach it)
 CAP_ENV OFF                           # older model with metal above/below and blockers
 DENSITY_WINDOW 1.0                    # CAP_ENV only: length over which metal density is measured
 SAMELAYER_END_FILE Endtable_Capbench.cfg
@@ -133,6 +137,21 @@ MAX_SEG_LEN 0        # if > 0, wires are cut so no resistor is longer than this
 MERGE_FRAGMENTS ON
 MIN_RUN 0.0
 ```
+
+**Sparse layouts (optional, Dec 2026)**
+
+```
+HALO met3 6                           # per-layer reach; the captable needs rows that far (far rows + RUNFACTOR)
+FAR_ENV OFF                           # far rows vs the metal under / over the gap (captable FARENV / FARCOVER)
+SKIPLAYER_FILE Skiplayer_X.cfg        # coupling 2-3 layers apart (Skip_Layer_Study.py)
+SKIPLAYER OFF
+```
+
+Far captable rows (past `HALO`) come with a `RUNFACTOR` block: a facing run of length L at spacing s couples
+per-µm(s) × L × f(L/s), because the per-µm value of a far row comes from long lines. The line-end term stops at the
+end table's last spacing. All of this is made by `Calibrate.py` from a stack file with `FAR_SPACINGS <layer>`,
+`FAR_LENGTHS`, per-layer `HALO` and `SKIPLAYER_PAIRS` (see `Stacks/Stack_Capbench_Far.cfg`). With none of these lines
+pex gives exactly the results it gave before.
 
 `Tables/Tech_Capbench.cfg` is the complete file used for the CapBench results.
 
@@ -180,7 +199,9 @@ merged library GDS, several files or a folder. `--cell-lef` (optional) gives the
 Every contact and via (the cells' contacts, the layout's vias, the DEF's route vias) is also written as a DEF via
 whose pads are the cut itself, so that pex joins the two layers through the cut's resistance. Such a pad lies inside
 metal that is already there, so pex gives it no capacitance of its own: the capacitance is exactly the same as
-without vias (checked on 13 CapBench windows and the test layouts). `--no-vias` writes the old metal-only DEF. In complete-GDS mode, a top-level label names its net; a net with
+without vias (checked on 13 CapBench windows and the test layouts). `--no-vias` writes the old metal-only DEF. Supply nets' cuts are left out by default (they add no
+capacitance, the SPEF has no supply nets, and on a whole chip they are millions of filler-cell contacts);
+`--supply-vias` writes them too. In complete-GDS mode, a top-level label names its net; a net with
 only cell-pin labels is named `X<k>_<cell>/<pin>`, one with none `n<k>`. Another PDK needs its own layer map
 (`Tools/Layer_Maps/Gds_<PDK>.cfg`: metal, label and contact layer numbers, cell outline, power labels).
 
@@ -244,8 +265,14 @@ What goes in:
 
 pex warns about nets whose pieces are not joined (a missing via or contact: CapBench's window DEFs have no vias, so
 most of their nets are split). A cut layer without a `CUT_R` line joins its two layers with no resistor, as if
-shorted. For SKY130, add the other via layers to the tech file; nominal values (check them against the PDK documents): `CUT_R via 4.5`, `CUT_R via2 3.41`,
-`CUT_R via3 3.41`, `CUT_R via4 0.38`.
+shorted. For SKY130, add the other via layers to the tech file, with the values OpenROAD uses
+(`flow/platforms/sky130hd/setRC.tcl` in OpenROAD-flow-scripts): `CUT_R via 4.5`, `CUT_R via2 3.368786`,
+`CUT_R via3 0.376635`, `CUT_R via4 0.0058` (mcon 9.3 is already there).
+
+Whole chip: `./pex full.def tech.cfg out.sampex --ground-mirror=off --check=off --pins=full.def.pins --spef=out.spef`.
+The SUPPLY nets of the pins file get no ground value of their own (their metal still shields the others).
+`Tools/Compare_Spef.py ours.spef other.spef` compares two SPEFs of a design net by net (totals, ground, coupling,
+driver-to-load resistance).
 
 ## Folders
 

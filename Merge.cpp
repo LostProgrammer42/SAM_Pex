@@ -1,3 +1,4 @@
+#include <unordered_map>
 // Merge.cpp -- merge fragmented wires of the same net into proper rectangles.
 // Included by Pex_Test.cpp (unity build) after Connectivity.cpp; runs right after the DEF is parsed.
 //
@@ -86,15 +87,42 @@ inline MergeStats mergeFragments(Design& design) {
     map<pair<int, int>, vector<int>> wiresByNetLayer;
     for (auto& shape : design.shapes) if (!shape.isVia && shape.direction != 'N') wiresByNetLayer[{shape.net, shape.layer}].push_back(shape.id);
     vector<char> touchesSameDirection(shapeCount, 0);  // marks a wire that touches another wire of the same direction
-    for (auto& group : wiresByNetLayer)
-        for (size_t idxA = 0; idxA < group.second.size(); ++idxA)
-            for (size_t idxB = idxA + 1; idxB < group.second.size(); ++idxB) {
-                const Shape& wireA = design.shapes[group.second[idxA]];
-                const Shape& wireB = design.shapes[group.second[idxB]];
-                if (!rectsShareAreaOrEdge(wireA.box, wireB.box)) continue;
-                unionFind.unite(wireA.id, wireB.id);
-                if (wireA.direction == wireB.direction) touchesSameDirection[wireA.id] = touchesSameDirection[wireB.id] = 1;
-            }
+    // Touching pairs inside each (net, layer) group, found through a grid of 2 um cells (the same pairs as testing
+    // every pair, without the n^2 cost: a supply net of a whole chip has millions of wires on one layer).
+    const double cellSize = 2.0;
+    vector<int> lastSeenBy(shapeCount, -1);
+    for (auto& group : wiresByNetLayer) {
+        unordered_map<long long, vector<int>> cells;
+        auto cellRange = [&](const Rect& box, long long& xLo, long long& yLo, long long& xHi, long long& yHi) {
+            xLo = (long long)floor((box.xMin - GEOM_EPS) / cellSize); xHi = (long long)floor((box.xMax + GEOM_EPS) / cellSize);
+            yLo = (long long)floor((box.yMin - GEOM_EPS) / cellSize); yHi = (long long)floor((box.yMax + GEOM_EPS) / cellSize);
+        };
+        auto cellKey = [](long long cx, long long cy) { return cx * 4000003LL + cy; };
+        for (int shapeId : group.second) {
+            long long xLo, yLo, xHi, yHi;
+            cellRange(design.shapes[shapeId].box, xLo, yLo, xHi, yHi);
+            for (long long cx = xLo; cx <= xHi; ++cx)
+                for (long long cy = yLo; cy <= yHi; ++cy) cells[cellKey(cx, cy)].push_back(shapeId);
+        }
+        for (int idA : group.second) {
+            const Shape& wireA = design.shapes[idA];
+            long long xLo, yLo, xHi, yHi;
+            cellRange(wireA.box, xLo, yLo, xHi, yHi);
+            for (long long cx = xLo; cx <= xHi; ++cx)
+                for (long long cy = yLo; cy <= yHi; ++cy) {
+                    auto found = cells.find(cellKey(cx, cy));
+                    if (found == cells.end()) continue;
+                    for (int idB : found->second) {
+                        if (idB <= idA || lastSeenBy[idB] == idA) continue;   // each pair once
+                        lastSeenBy[idB] = idA;
+                        const Shape& wireB = design.shapes[idB];
+                        if (!rectsShareAreaOrEdge(wireA.box, wireB.box)) continue;
+                        unionFind.unite(wireA.id, wireB.id);
+                        if (wireA.direction == wireB.direction) touchesSameDirection[wireA.id] = touchesSameDirection[wireB.id] = 1;
+                    }
+                }
+        }
+    }
     map<int, vector<int>> clusters;
     for (auto& group : wiresByNetLayer) for (int shapeId : group.second) clusters[unionFind.findRoot(shapeId)].push_back(shapeId);
 

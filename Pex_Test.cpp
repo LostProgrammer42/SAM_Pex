@@ -11,6 +11,7 @@
 #include "Interlayer.cpp"     // adjacent-layer coupling from the FastCap2 table
 #include "GroundV3.cpp"       // ground (substrate) capacitance
 #include "Ends.cpp"           // extra coupling at the ends of same-layer facing stretches
+#include "FarSkip.cpp"        // sparse layouts: far rows vs the metal under / over the gap; coupling 2-3 layers apart
 #include "RCNet.cpp"          // resistor network with the coupling capacitors on it
 #include "Spef.cpp"           // cell pins on the network, ground on the nodes, SPEF output
 
@@ -40,12 +41,13 @@ inline Coupling basicPairCoupling(const Tech& tech, const Shape& shapeA, const S
         } else {
             return result;  // diagonal neighbours, touching, or overlapping
         }
-        if (spacing > tech.halo) return result;
+        if (spacing > tech.haloFor(shapeA.layer)) return result;
         const Layer& layerInfo = tech.layers[shapeA.layer];
         double widthA = gapInX ? shapeA.box.xMax - shapeA.box.xMin : shapeA.box.yMax - shapeA.box.yMin;   // extent across the gap = width
         double widthB = gapInX ? shapeB.box.xMax - shapeB.box.xMin : shapeB.box.yMax - shapeB.box.yMin;
         if (tech.useCaptable)
-            result.sidewallFF = parallelRun * sameLayerCouplingPerUm(tech, shapeA.layer, spacing, widthA, widthB);  // captable value is fF per um of run
+            result.sidewallFF = parallelRun * sameLayerCouplingPerUm(tech, shapeA.layer, spacing, widthA, widthB)   // captable value is fF per um of run
+                                * sameLayerRunFactor(tech, shapeA.layer, spacing, parallelRun, widthA, widthB);   // far rows: short-run factor (1 elsewhere)
         else
             result.sidewallFF = tech.permittivity() * tech.fringeFactor * layerInfo.thickness * parallelRun / spacing;
         if (geomOut) {
@@ -257,6 +259,23 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                        const ShapeFinder& findNearby, vector<ShapePair>* records = nullptr) {
     if (shapes[idxA].net == shapes[idxB].net) return;   // a net does not couple to itself (the table path below must not either)
     if (shapes[idxA].insideOwnWire || shapes[idxB].insideOwnWire) return;   // a pad inside its own wire: its metal is the wire's
+    if (abs(shapes[idxA].layer - shapes[idxB].layer) >= 2) {   // SKIPLAYER ON: wires 2-3 layers apart, layers between empty
+        if (!tech.skipLayerOn || !skipLayerTables.loaded) return;
+        PairGeometry skipGeom;
+        double value = skipLayerCoupling(tech, shapes, findNearby, shapes[idxA], shapes[idxB], &skipGeom);
+        if (value <= 0) return;
+        Coupling skipCoupling;
+        skipCoupling.overlapFF = value;
+        NetPair netPair(min(shapes[idxA].net, shapes[idxB].net), max(shapes[idxA].net, shapes[idxB].net));
+        couplings[netPair].overlapFF += value;
+        if (records) {
+            ShapePair record;
+            record.shapeA = idxA; record.shapeB = idxB;
+            record.beforeBlocking = skipCoupling; record.coupling = skipCoupling; record.geom = skipGeom;
+            records->push_back(record);
+        }
+        return;
+    }
     PairGeometry geom;
     Coupling beforeBlocking = basicPairCoupling(tech, shapes[idxA], shapes[idxB], &geom);
     if (tech.interlayerOn && interlayerTables.loaded && abs(shapes[idxA].layer - shapes[idxB].layer) == 1) {
@@ -284,6 +303,11 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                 addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, perUmAtEnds);
             }
         } else {   // today's model: C spread evenly over the clear intervals
+            if (tech.farEnvOn && coupling.sidewallFF > 0) {   // FAR_ENV ON: far rows scaled by the metal under / over the gap
+                double factor = farEnvFactor(tech, shapes, findNearby, shapes[idxA], shapes[idxB], geom);
+                if (factor != 1.0) { ++farEnvStats.pairs; farEnvStats.beforeFF += coupling.sidewallFF; farEnvStats.scaledFF += coupling.sidewallFF * factor; }
+                coupling.sidewallFF *= factor;
+            }
             double clearTotal = 0;
             for (auto& interval : geom.clearIntervals) clearTotal += interval.second - interval.first;
             for (auto& interval : geom.clearIntervals) {
@@ -395,7 +419,7 @@ CouplingMap extractWithQuadTrees(const Tech& tech, const vector<Shape>& shapes, 
         int shapeId = shape.id;
         candidates.clear();
         // same layer: neighbours within the halo; count each pair once (j > i)
-        trees[shape.layer].query(shape.box.expanded(tech.halo + GEOM_EPS), [&](int otherId) {
+        trees[shape.layer].query(shape.box.expanded(tech.haloFor(shape.layer) + GEOM_EPS), [&](int otherId) {
             if (otherId > shapeId) candidates.push_back(otherId);
         });
         // layer above: shapes overlapping this box (each cross-layer pair seen once, from the lower shape)
@@ -403,6 +427,10 @@ CouplingMap extractWithQuadTrees(const Tech& tech, const vector<Shape>& shapes, 
             double interlayerReach = (tech.interlayerOn && interlayerTables.loaded) ? 1.0 + 2 * GEOM_EPS : 0.0;
             trees[shape.layer + 1].query(interlayerReach > 0 ? shape.box.expanded(interlayerReach) : shape.box, [&](int otherId) { candidates.push_back(otherId); });
         }
+        if (tech.skipLayerOn && skipLayerTables.loaded)   // SKIPLAYER ON: layers 2 and 3 up, within the table's reach
+            for (int layerGap = 2; layerGap <= 3; ++layerGap)
+                if (shape.layer + layerGap < layerCount && skipLayerTables.hasPair(shape.layer, shape.layer + layerGap))
+                    trees[shape.layer + layerGap].query(shape.box.expanded(skipLayerTables.reach + GEOM_EPS), [&](int otherId) { candidates.push_back(otherId); });
         // Evaluate only after the queries above have finished: slab blocking runs its own tree
         // queries, and a tree's visit stamps are not reentrant.
         for (int otherId : candidates) {
@@ -423,7 +451,7 @@ CouplingMap extractBruteForce(const Tech& tech, const vector<Shape>& shapes) {
     };
     for (size_t idxA = 0; idxA < shapes.size(); ++idxA)
         for (size_t idxB = idxA + 1; idxB < shapes.size(); ++idxB) {
-            if (abs(shapes[idxA].layer - shapes[idxB].layer) > 1) continue;
+            if (abs(shapes[idxA].layer - shapes[idxB].layer) > (tech.skipLayerOn && skipLayerTables.loaded ? 3 : 1)) continue;
             ++bruteCandidateCount;
             evaluateShapePair(couplings, tech, shapes, (int)idxA, (int)idxB, findNearby, &pairRecords);
         }
@@ -566,7 +594,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
     "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] "
-    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef]\n";
+    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off] [--far-env=on|off] [--skip-layer=on|off]\n";
 
 // The on/off options and the Tech switch each one sets.
 struct OnOffOption {
@@ -577,6 +605,7 @@ static const OnOffOption ON_OFF_OPTIONS[] = {
     {"merge", &Tech::mergeFragmentsOn},     {"cap-env", &Tech::capEnvOn},        {"interlayer", &Tech::interlayerOn},
     {"arm", &Tech::crossingArmOn},          {"dedup", &Tech::crossingDedupOn},   {"ground", &Tech::groundOn},
     {"ground-mirror", &Tech::groundMirror}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
+    {"check", &Tech::bruteCheckOn},         {"far-env", &Tech::farEnvOn},       {"skip-layer", &Tech::skipLayerOn},
 };
 // The options that take another kind of value.
 static const char* VALUE_OPTIONS[] = {"model", "min-run", "halo", "end-capenv", "pins", "spef"};
@@ -659,6 +688,7 @@ static bool applyCommandLineOptions(const CommandLine& cmd, Tech& tech) {
     }
     if (given("min-run") && !parseLengthOption("min-run", cmd.options.at("min-run"), false, tech.minRunLength)) return false;
     if (given("halo") && !parseLengthOption("halo", cmd.options.at("halo"), true, tech.halo)) return false;
+    if (given("halo")) tech.haloOfLayer.clear();   // --halo sets every layer's reach
     // a new model or HALO: check the captable again (notes a table that ends below the new HALO)
     if ((given("model") || given("halo")) && !checkCaptableCoversLayers(tech)) return false;
     return true;
@@ -666,6 +696,13 @@ static bool applyCommandLineOptions(const CommandLine& cmd, Tech& tech) {
 
 // Loads the tables of every model that is on, and checks that the settings fit together.
 static bool loadModelTables(Tech& tech) {
+    if (tech.skipLayerOn) {
+        if (tech.skipLayerPath.empty()) {
+            fprintf(stderr, "error: SKIPLAYER ON needs a SKIPLAYER_FILE line in the tech file\n");
+            return false;
+        }
+        if (!loadSkipLayerTables(tech.skipLayerPath, tech.layers, skipLayerTables)) return false;
+    }
     if (!tech.interlayerOn) tech.crossingDedupOn = false;   // only table crossings are checked for duplicates
     if (tech.interlayerOn) {
         if (tech.interlayerPath.empty()) {
@@ -786,7 +823,13 @@ static vector<QuadTree> buildQuadTrees(const Design& design, const Tech& tech) {
 // value per net.  Prints the ground summary line.
 static bool checkGroundAgainstBruteForce(const Tech& tech, const Design& design) {
     bool groundMatches = true;
-    if (tech.groundOn) {
+    if (tech.groundOn && !tech.bruteCheckOn) {
+        double totalGround = 0;
+        for (double value : groundPerNet) totalGround += value;
+        printf("\nGround (v3): %ld pieces, %.4f fF in total (isolated value %.4f fF: surroundings keep %.0f%%); brute-force check skipped\n",
+               groundStats.pieceCount, totalGround, groundStats.isolatedFF,
+               groundStats.isolatedFF > 0 ? 100 * totalGround / groundStats.isolatedFF : 0.0);
+    } else if (tech.groundOn) {
         ShapeFinder findBrute = [&](int layer, const Rect& region, const function<void(int)>& visit) {
             for (const Shape& shape : design.shapes)
                 if (shape.layer == layer && !shape.insideOwnWire && rectsTouch(shape.box, region)) visit(shape.id);
@@ -807,6 +850,12 @@ static bool checkGroundAgainstBruteForce(const Tech& tech, const Design& design)
 
 // What each model did on this design (counts from both the tree and the brute-force run).
 static void printModelStats(const Tech& tech) {
+    if (tech.farEnvOn)
+        printf("\nFar rows and the metal under / over the gap: %ld pairs scaled, %.4f fF -> %.4f fF (tree + brute)\n",
+               farEnvStats.pairs, farEnvStats.beforeFF, farEnvStats.scaledFF);
+    if (tech.skipLayerOn)
+        printf("\nLayers 2-3 apart: %ld parallel runs %.4f fF, %ld crossings %.4f fF (tree + brute)\n",
+               skipLayerStats.parallel, skipLayerStats.parallelFF, skipLayerStats.crossings, skipLayerStats.crossingFF);
     if (tech.interlayerOn)
         printf("\nInter-layer table: %ld crossings, %ld parallel runs evaluated (tree + brute), %ld overlaps by the old formula\n",
                interlayerStats.crossings, interlayerStats.parallelRuns, interlayerStats.oldFormula);
@@ -892,6 +941,20 @@ int main(int argc, char** argv) {
 
     Design design;
     if (!readDesign(cmd.defPath, tech, design)) return 1;
+    // pins file (SPEF): read now, so that its SUPPLY nets can skip their own ground value
+    vector<PinSpot> pins;
+    set<string> localNets, supplyNets;
+    if (cmd.options.count("pins") && !cmd.options.count("spef")) fprintf(stderr, "warning: --pins is only used with --spef\n");
+    else if (cmd.options.count("pins")) {
+        if (!readPinsFile(cmd.options.at("pins"), tech, pins, localNets, &supplyNets)) return 1;
+        groundSkipNet.assign(design.netNames.size(), 0);
+        int skipped = 0;
+        for (const string& name : supplyNets) {
+            auto found = design.netIdByName.find(name);
+            if (found != design.netIdByName.end()) { groundSkipNet[found->second] = 1; ++skipped; }
+        }
+        if (skipped) printf("Supply nets from the pins file (no ground value of their own; not in the SPEF): %d\n", skipped);
+    }
     vector<QuadTree> trees = buildQuadTrees(design, tech);
     int padsInsideWires = markPadsInsideWires(design, trees);
     if (padsInsideWires > 0) printf("Via pads inside a wire of their own net (contacts; no capacitance of their own): %d\n", padsInsideWires);
@@ -900,7 +963,8 @@ int main(int argc, char** argv) {
     auto startTime = chrono::steady_clock::now();
     Connectivity conn = buildConnectivity(design, trees);
     printConnectivity(design, tech, conn);
-    printf("  validation vs brute force: %s\n", sameConnectivity(conn, buildConnectivityBruteForce(design)) ? "PASS" : "FAIL");
+    if (tech.bruteCheckOn) printf("  validation vs brute force: %s\n", sameConnectivity(conn, buildConnectivityBruteForce(design)) ? "PASS" : "FAIL");
+    else printf("  validation vs brute force: skipped (--check=off)\n");
 
     vector<ShapePair> pairRecords;
     CouplingMap couplings = extractWithQuadTrees(tech, design.shapes, trees, &pairRecords);
@@ -921,26 +985,21 @@ int main(int argc, char** argv) {
     auto treeDoneTime = chrono::steady_clock::now();
 
     // the same extraction by brute force must give identical results
-    CouplingMap bruteCouplings = extractBruteForce(tech, design.shapes);
+    CouplingMap bruteCouplings;
+    if (tech.bruteCheckOn) bruteCouplings = extractBruteForce(tech, design.shapes);
     auto bruteDoneTime = chrono::steady_clock::now();
-    bool allChecksPass = sameCouplings(couplings, bruteCouplings);
+    bool allChecksPass = !tech.bruteCheckOn || sameCouplings(couplings, bruteCouplings);
     allChecksPass = checkGroundAgainstBruteForce(tech, design) && allChecksPass;
     printModelStats(tech);
-    printf("\nValidation vs brute force: %s\n", allChecksPass ? "PASS (identical)" : "FAIL (mismatch!)");
+    if (tech.bruteCheckOn) printf("\nValidation vs brute force: %s\n", allChecksPass ? "PASS (identical)" : "FAIL (mismatch!)");
+    else printf("\nValidation vs brute force: skipped (--check=off)\n");
     printf("  candidate pairs evaluated: tree=%ld  brute=%ld\n", treeCandidateCount, bruteCandidateCount);
     printf("  time: tree=%.3f ms  brute=%.3f ms\n", chrono::duration<double, milli>(treeDoneTime - startTime).count(),
            chrono::duration<double, milli>(bruteDoneTime - treeDoneTime).count());
 
     printCouplingTables(tech, design, couplings, pairRecords);
     printf("\nContributing shape pairs recorded: %zu\n", pairRecords.size());
-    if (cmd.options.count("spef")) {
-        vector<PinSpot> pins;
-        set<string> localNets;
-        if (cmd.options.count("pins") && !readPinsFile(cmd.options.at("pins"), tech, pins, localNets)) return 1;
-        if (!writeSpef(cmd.options.at("spef"), design, tech, network, groundPerNet, pins, localNets)) return 1;
-    } else if (cmd.options.count("pins")) {
-        fprintf(stderr, "warning: --pins is only used with --spef\n");
-    }
+    if (cmd.options.count("spef") && !writeSpef(cmd.options.at("spef"), design, tech, network, groundPerNet, pins, localNets)) return 1;
     if (writeSampex(cmd.outPath, design, tech, trees, couplings, pairRecords, conn, network))
         printf("\nWrote %s\n", cmd.outPath.c_str());
     return allChecksPass ? 0 : 2;

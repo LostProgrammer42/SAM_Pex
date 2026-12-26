@@ -327,6 +327,9 @@ inline void addStretchEnds(const vector<Shape>& shapes, const ShapeFinder& findN
                            PairGeometry& geom, Coupling& coupling, double perUm, bool surroundingsOn = false,
                            const double* perUmAtEnd = nullptr) {   // CAP_ENV ON: per-um value at each end
     if (!stretchEndTables.loaded || geom.clearIntervals.empty() || perUm <= 0) return;
+    // past the end table's widest spacing (a far row, HALO <layer> beyond it): the far rows' RUNFACTOR covers the ends
+    if (shapeA.layer < (int)stretchEndTables.byLayer.size() && !stretchEndTables.byLayer[shapeA.layer].empty() &&
+        geom.gap > stretchEndTables.byLayer[shapeA.layer].back().spacing * (1 + 1e-9)) return;
     bool runAlongY = (geom.facingAxis == 'x');                         // gap in x -> the walls run along y
     double runStart = runAlongY ? geom.slabYMin : geom.slabXMin, runEnd = runAlongY ? geom.slabYMax : geom.slabXMax;
     const double MAX_FOLLOW = 4.0, GOES_ON_MIN = 1e-3;

@@ -23,7 +23,8 @@ struct PinSpot {
 //   PORT <port> <net> <I|O|B> <layer> <x1> <y1> <x2> <y2>
 //   LOCAL <net>         a net that is not in the netlist (its capacitance goes to ground)
 //   SUPPLY <net>        a power / ground net (same; added to VDD / VSS / GND / VCC)
-inline bool readPinsFile(const string& path, const Tech& tech, vector<PinSpot>& pins, set<string>& localNets) {
+inline bool readPinsFile(const string& path, const Tech& tech, vector<PinSpot>& pins, set<string>& localNets,
+                         set<string>* supplyNets = nullptr) {
     ifstream file(path);
     if (!file) {
         fprintf(stderr, "error: cannot open pins file '%s'\n", path.c_str());
@@ -47,6 +48,7 @@ inline bool readPinsFile(const string& path, const Tech& tech, vector<PinSpot>& 
             string net;
             if (!(in >> net)) return bad("LOCAL|SUPPLY <net>");
             localNets.insert(net);
+            if (keyword == "SUPPLY" && supplyNets) supplyNets->insert(net);
             continue;
         }
         PinSpot spot;
@@ -118,6 +120,20 @@ inline int markPadsInsideWires(Design& design, vector<QuadTree>& trees) {
     return marked;
 }
 
+// A name as SPEF writes it: a character other than a letter, digit, _, the bus brackets [] and the divider / gets a
+// backslash (e.g. clknet_0_counter.clk -> clknet_0_counter\.clk, as OpenRCX writes it).  Characters already escaped
+// in the DEF name keep their one backslash.
+inline string spefName(const string& name) {
+    string out;
+    for (size_t idx = 0; idx < name.size(); ++idx) {
+        char c = name[idx];
+        if (c == '\\' && idx + 1 < name.size()) { out += c; out += name[++idx]; continue; }
+        if (!isalnum((unsigned char)c) && c != '_' && c != '[' && c != ']' && c != '/') out += '\\';
+        out += c;
+    }
+    return out;
+}
+
 inline bool writeSpef(const string& path, const Design& design, const Tech& tech, const RCNetwork& network,
                       const vector<double>& groundPerNet, const vector<PinSpot>& pins, const set<string>& localNets) {
     const int netCount = (int)design.netNames.size();
@@ -166,7 +182,7 @@ inline bool writeSpef(const string& path, const Design& design, const Tech& tech
         if (node < 0) node = nearestNode(1.0, true);
         if (node < 0) node = nearestNode(1.0, false);
         if (node < 0) { ++pinsNoNode; continue; }
-        string label = pin.isPort ? pin.pin : pin.instance + ":" + pin.pin;
+        string label = pin.isPort ? spefName(pin.pin) : spefName(pin.instance) + ":" + spefName(pin.pin);
         if (!nodeLabel.count(node)) nodeLabel[node] = label;
         else aliases.push_back({node, label});
         pinsOfNet[net].push_back({&pin, node, label, network.nodes[node].x, network.nodes[node].y});   // *C: where the pin's node is
@@ -229,13 +245,13 @@ inline bool writeSpef(const string& path, const Design& design, const Tech& tech
                  "*T_UNIT 1 NS\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n*L_UNIT 1 HENRY\n\n*NAME_MAP\n",
             design.name.empty() ? "design" : design.name.c_str(), date);
     for (int net = 0; net < netCount; ++net)
-        if (written[net]) fprintf(out, "*%d %s\n", mapIndex[net], design.netNames[net].c_str());
+        if (written[net]) fprintf(out, "*%d %s\n", mapIndex[net], spefName(design.netNames[net]).c_str());
     bool anyPort = false;
     for (const PinSpot& pin : pins) anyPort = anyPort || pin.isPort;
     if (anyPort) {
         fprintf(out, "\n*PORTS\n");
         for (const PinSpot& pin : pins)
-            if (pin.isPort) fprintf(out, "%s %s\n", pin.pin.c_str(), pin.direction.c_str());
+            if (pin.isPort) fprintf(out, "%s %s\n", spefName(pin.pin).c_str(), pin.direction.c_str());
     }
 
     // capacitors and resistors of each net (one pass, so that writing stays linear in the design's size)

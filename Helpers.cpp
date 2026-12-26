@@ -225,6 +225,18 @@ struct Tech {
     double epsilonR = 3.9;
     double fringeFactor = 1.0;
     double halo = 1.0;
+    vector<double> haloOfLayer;    // HALO <layer> <um>: that layer's own reach (0 = the global HALO); empty = none given
+    vector<pair<string, double>> haloLines;   // HALO <layer> <um> lines as read (resolved once the layers are known)
+    double haloFor(int layer) const { return layer < (int)haloOfLayer.size() && haloOfLayer[layer] > 0 ? haloOfLayer[layer] : halo; }
+    // RUNFACTOR blocks of the captable (far same-layer rows): per layer, per width, per spacing -> (run / spacing, factor)
+    vector<map<double, map<double, vector<pair<double, double>>>>> runFactors;
+    // FAR_ENV ON: far rows (past the last plain row) scaled by the nearest metal under / over the gap (Far_Env_Study)
+    bool farEnvOn = false;
+    vector<array<map<int, vector<pair<double, double>>>, 2>> farEnv;   // layer -> [below, above] -> depth -> (spacing, factor)
+    vector<map<int, vector<pair<double, double>>>> farCover;            // layer -> depth below -> (cover, share)
+    // SKIPLAYER ON: coupling between layers 2-3 apart where the layers between are empty (Skip_Layer_Study)
+    bool skipLayerOn = false;
+    string skipLayerFile, skipLayerPath;
     bool mergeFragmentsOn = true;  // MERGE_FRAGMENTS ON|OFF: merge fragmented same-net wires after parsing
     double minRunLength = 0;     // um; facing runs shorter than this get no cuts of their own (MIN_RUN); 0 = off
     double maxResistorLength = 0;  // um; if > 0, wires are cut so no resistor is longer than this (MAX_SEG_LEN)
@@ -244,6 +256,7 @@ struct Tech {
     bool crossingDedupOn = false;     // INTERLAYER_DEDUP ON: one crossing value per spot (needs INTERLAYER ON)
     bool groundOn = false;    // GROUND ON: capacitance to the substrate, model v3 (GROUND_V3_FILE, shape-based)
     string groundV3File, groundV3Path;
+    bool bruteCheckOn = true;   // --check=off: skip the brute-force double checks (they compare every shape with every other: too slow for a whole chip)
     bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
     string crossingArmFile, crossingArmPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
     bool stretchEndsOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
@@ -265,6 +278,58 @@ struct Tech {
 };
 
 // CAP_ENV OFF table lookup: the NONE curve (WIDTH ANY: exactly t.curves, as before).
+// Short-run factor of a far same-layer row (captable RUNFACTOR blocks): a facing run of length L at spacing s couples
+// per_um(s) * L * f(L / s), with f < 1 for runs short against the spacing (the per-um value of a far row comes from
+// long lines).  1 where the layer has no RUNFACTOR blocks, and up to the last plain row (the rows the line-end table
+// was made with); between that row and the first factor row f is blended in log(spacing).  For runs longer than the
+// last row, the missing part shrinks as 1 / run (a fixed shortfall at each end).
+inline double runFactorRows(const vector<pair<double, double>>& rows, double ratio) {
+    if (rows.empty()) return 1.0;
+    if (ratio <= rows.front().first) return rows.front().second;
+    if (ratio >= rows.back().first) return 1.0 - (1.0 - rows.back().second) * rows.back().first / ratio;
+    size_t idx = 0;
+    while (rows[idx + 1].first < ratio) ++idx;
+    double weight = log(ratio / rows[idx].first) / log(rows[idx + 1].first / rows[idx].first);
+    return rows[idx].second + weight * (rows[idx + 1].second - rows[idx].second);
+}
+inline double runFactorAtWidth(const map<double, vector<pair<double, double>>>& bySpacing, double plainLast, double spacing, double ratio) {
+    if (bySpacing.empty()) return 1.0;
+    double firstFactor = bySpacing.begin()->first;
+    if (spacing <= plainLast) return 1.0;
+    if (spacing < firstFactor) {   // between the last plain row and the first factor row
+        double weight = log(spacing / plainLast) / log(firstFactor / plainLast);
+        return 1.0 + weight * (runFactorRows(bySpacing.begin()->second, ratio) - 1.0);
+    }
+    auto upper = bySpacing.lower_bound(spacing);
+    if (upper == bySpacing.end()) return runFactorRows(prev(upper)->second, ratio);
+    if (upper == bySpacing.begin() || fabs(upper->first - spacing) < 1e-9) return runFactorRows(upper->second, ratio);
+    auto lower = prev(upper);
+    double weight = log(spacing / lower->first) / log(upper->first / lower->first);
+    return runFactorRows(lower->second, ratio) + weight * (runFactorRows(upper->second, ratio) - runFactorRows(lower->second, ratio));
+}
+inline double sameLayerRunFactor(const Tech& tech, int layer, double spacing, double run, double widthA, double widthB) {
+    if (layer >= (int)tech.runFactors.size() || tech.runFactors[layer].empty() || spacing <= 0) return 1.0;
+    const auto& byWidth = tech.runFactors[layer];
+    // the last plain row: the largest NONE-curve spacing below the first factor spacing
+    double firstFactor = 1e300;
+    for (auto& width : byWidth) if (!width.second.empty()) firstFactor = min(firstFactor, width.second.begin()->first);
+    double plainLast = 0;
+    const LayerCapEnvTables& tables = tech.capEnvTables[layer];
+    const CouplingCurve* curve = tables.curvesByWidth[ENV_NONE].empty() ? &tech.captableCurves[layer] : &tables.curvesByWidth[ENV_NONE].begin()->second;
+    for (double rowSpacing : curve->spacings) if (rowSpacing < firstFactor - 1e-9) plainLast = rowSpacing;
+    if (plainLast <= 0) plainLast = firstFactor;
+    auto atWidth = [&](double width) {   // interpolated in log(width) between the table's widths, clamped at the ends
+        auto upper = byWidth.lower_bound(width);
+        if (upper == byWidth.end()) return runFactorAtWidth(prev(upper)->second, plainLast, spacing, run / spacing);
+        if (upper == byWidth.begin() || fabs(upper->first - width) < 1e-9) return runFactorAtWidth(upper->second, plainLast, spacing, run / spacing);
+        auto lower = prev(upper);
+        double weight = log(width / lower->first) / log(upper->first / lower->first);
+        double low = runFactorAtWidth(lower->second, plainLast, spacing, run / spacing), high = runFactorAtWidth(upper->second, plainLast, spacing, run / spacing);
+        return low + weight * (high - low);
+    };
+    return sqrt(atWidth(widthA) * atWidth(widthB));
+}
+
 inline double sameLayerCouplingPerUm(const Tech& tech, int layer, double spacing, double widthA, double widthB) {
     if (layer >= (int)tech.capEnvTables.size() || tech.capEnvTables[layer].curvesByWidth[ENV_NONE].empty()) return tech.captableCurves[layer].valueAt(spacing);
     return pairCouplingForState(tech.capEnvTables[layer], ENV_NONE, spacing, widthA, widthB);
@@ -336,6 +401,11 @@ inline bool loadCaptable(const string& path, Tech& tech) {
         size_t lastSlash = path.find_last_of("/\\");
         if (tech.crossingArmPath[0] != '/' && lastSlash != string::npos) tech.crossingArmPath = path.substr(0, lastSlash + 1) + tech.crossingArmPath;
     }
+    if (!tech.skipLayerFile.empty()) {
+        tech.skipLayerPath = tech.skipLayerFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.skipLayerPath[0] != '/' && lastSlash != string::npos) tech.skipLayerPath = path.substr(0, lastSlash + 1) + tech.skipLayerPath;
+    }
     if (!tech.stretchEndFile.empty()) {
         tech.stretchEndPath = tech.stretchEndFile;
         size_t lastSlash = path.find_last_of("/\\");
@@ -343,6 +413,11 @@ inline bool loadCaptable(const string& path, Tech& tech) {
     }
     tech.captableCurves.assign(tech.layers.size(), CouplingCurve());
     tech.capEnvTables.assign(tech.layers.size(), LayerCapEnvTables());
+    tech.runFactors.assign(tech.layers.size(), {});
+    tech.farEnv.assign(tech.layers.size(), {});
+    tech.farCover.assign(tech.layers.size(), {});
+    vector<pair<double, double>>* runRows = nullptr;   // the RUNFACTOR block being read (nullptr: skipped, ENV other than NONE)
+    bool inRunFactor = false;
     string line;
     int lineNumber = 0;
     enum Mode { NONE_OPEN, CURVE, DENS, BLOCK } openBlock = NONE_OPEN;
@@ -369,6 +444,47 @@ inline bool loadCaptable(const string& path, Tech& tech) {
         istringstream lineStream(line);
         string keyword;
         if (!(lineStream >> keyword)) continue;
+        // RUNFACTOR <layer> WIDTH <w> ENV <state> SPACING <s> ... END: a far row's short-run factor (run / spacing, factor)
+        if (keyword == "RUNFACTOR") {
+            if (openBlock != NONE_OPEN || inRunFactor) return fail("RUNFACTOR found inside another block");
+            string layerName, widthKeyword, envKeyword, envValue, spacingKeyword;
+            double width, spacing;
+            int layerIdx;
+            if (!(lineStream >> layerName >> widthKeyword >> width >> envKeyword >> envValue >> spacingKeyword >> spacing) ||
+                widthKeyword != "WIDTH" || envKeyword != "ENV" || spacingKeyword != "SPACING")
+                return fail("expected: RUNFACTOR <layer> WIDTH <w> ENV <state> SPACING <um>");
+            if (!findLayer(layerName, layerIdx)) return fail("unknown layer '" + layerName + "' (not in the tech file)");
+            runRows = envValue == "NONE" ? &tech.runFactors[layerIdx][width][spacing] : nullptr;   // extraction uses ENV NONE
+            if (runRows) runRows->clear();
+            inRunFactor = true; blockName = "RUNFACTOR " + layerName;
+            continue;
+        }
+        // FARENV <layer> SIDE BELOW|ABOVE DEPTH <d> (rows: spacing factor); FARCOVER <layer> SIDE BELOW DEPTH <d> (rows: cover share)
+        if (keyword == "FARENV" || keyword == "FARCOVER") {
+            if (openBlock != NONE_OPEN || inRunFactor) return fail(keyword + " found inside another block");
+            string layerName, sideKeyword, side, depthKeyword;
+            int depth, layerIdx;
+            if (!(lineStream >> layerName >> sideKeyword >> side >> depthKeyword >> depth) || sideKeyword != "SIDE" ||
+                (side != "BELOW" && side != "ABOVE") || depthKeyword != "DEPTH" || depth < 1)
+                return fail("expected: " + keyword + " <layer> SIDE BELOW|ABOVE DEPTH <d>");
+            if (!findLayer(layerName, layerIdx)) return fail("unknown layer '" + layerName + "' (not in the tech file)");
+            if (keyword == "FARENV") runRows = &tech.farEnv[layerIdx][side == "BELOW" ? 0 : 1][depth];
+            else runRows = side == "BELOW" ? &tech.farCover[layerIdx][depth] : nullptr;
+            if (runRows) runRows->clear();
+            inRunFactor = true; blockName = keyword + " " + layerName;
+            continue;
+        }
+        if (inRunFactor) {
+            if (keyword == "END") { inRunFactor = false; runRows = nullptr; continue; }
+            double ratio, factor;
+            istringstream rowStream(line);
+            if (!(rowStream >> ratio >> factor) || !(ratio >= 0) || !(factor >= 0)) return fail(blockName + " row: expected two numbers >= 0");
+            if (runRows) {
+                if (!runRows->empty() && ratio <= runRows->back().first) return fail("RUNFACTOR rows must have increasing run/spacing");
+                runRows->push_back({ratio, factor});
+            }
+            continue;
+        }
         if (keyword == "CAPTABLE" || keyword == "DENSITY" || keyword == "BLOCKTABLE") {
             if (openBlock != NONE_OPEN) return fail(keyword + " found before END of the previous block (" + blockName + ")");
             string layerName;
@@ -537,10 +653,10 @@ inline bool checkCaptableCoversLayers(const Tech& tech) {
                     tech.layers[layerIdx].name.c_str(), tech.captableFile.c_str());
             return false;
         }
-        if (tech.captableCurves[layerIdx].spacings.back() < tech.halo)
+        if (tech.captableCurves[layerIdx].spacings.back() < tech.haloFor((int)layerIdx))
             fprintf(stderr,
                     "note: layer %s table ends at %.3f um, below HALO %.3f um: pairs in between get no coupling\n",
-                    tech.layers[layerIdx].name.c_str(), tech.captableCurves[layerIdx].spacings.back(), tech.halo);
+                    tech.layers[layerIdx].name.c_str(), tech.captableCurves[layerIdx].spacings.back(), tech.haloFor((int)layerIdx));
     }
     return true;
 }
@@ -562,6 +678,8 @@ inline bool Tech::*onOffKeywordFlag(const string& keyword) {
         {"INTERLAYER_ARM", &Tech::crossingArmOn},
         {"INTERLAYER", &Tech::interlayerOn},
         {"GROUND_MIRROR", &Tech::groundMirror},
+        {"FAR_ENV", &Tech::farEnvOn},
+        {"SKIPLAYER", &Tech::skipLayerOn},
     };
     auto found = FLAGS.find(keyword);
     return found == FLAGS.end() ? nullptr : found->second;
@@ -601,8 +719,20 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.epsilonR;
         } else if (keyword == "FRINGE_FACTOR") {
             lineStream >> tech.fringeFactor;
-        } else if (keyword == "HALO") {
-            lineStream >> tech.halo;
+        } else if (keyword == "HALO") {   // HALO <um>  or  HALO <layer> <um>
+            string first;
+            lineStream >> first;
+            char* parseEnd = nullptr;
+            double value = strtod(first.c_str(), &parseEnd);
+            if (parseEnd != first.c_str() && *parseEnd == 0) tech.halo = value;
+            else {
+                double layerHalo;
+                if (!(lineStream >> layerHalo) || !(layerHalo > 0)) {
+                    fprintf(stderr, "error: bad HALO line (expected HALO <um> or HALO <layer> <um>): %s\n", line.c_str());
+                    return false;
+                }
+                tech.haloLines.push_back({first, layerHalo});
+            }
         } else if (keyword == "MIN_RUN") {
             if (!(lineStream >> tech.minRunLength) || !(tech.minRunLength >= 0)) {
                 fprintf(stderr, "error: bad MIN_RUN line (expected a length in um, 0 = off): %s\n", line.c_str());
@@ -635,6 +765,8 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.crossingArmFile;
         } else if (keyword == "SAMELAYER_END_FILE") {
             lineStream >> tech.stretchEndFile;
+        } else if (keyword == "SKIPLAYER_FILE") {
+            lineStream >> tech.skipLayerFile;
         } else if (keyword == "GROUND_FILE") {
             fprintf(stderr, "error: GROUND_FILE (ground model v1) was removed -- v1 is shelved; use GROUND_V3_FILE\n");
             return false;
@@ -689,6 +821,14 @@ inline bool loadTech(const string& path, Tech& tech) {
             return false;
         }
         tech.layers[layerIdx].sheetResistance = entry.second;
+    }
+    if (!tech.haloLines.empty()) {
+        tech.haloOfLayer.assign(tech.layers.size(), 0.0);
+        for (auto& entry : tech.haloLines) {
+            int layerIdx = tech.layerIndex(entry.first);
+            if (layerIdx < 0) { fprintf(stderr, "error: HALO %s: unknown layer\n", entry.first.c_str()); return false; }
+            tech.haloOfLayer[layerIdx] = entry.second;
+        }
     }
     tech.captableCurves.assign(tech.layers.size(), CouplingCurve());
     if (!tech.captableFile.empty()) {

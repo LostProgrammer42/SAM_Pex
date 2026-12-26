@@ -209,6 +209,11 @@ struct GroundStats { long pieceCount = 0; double totalFF = 0, isolatedFF = 0; };
 GroundStats groundStats;
 
 // ground per net (fF); stats = add to gG3
+// Nets whose own ground is not computed (empty = all are): the SUPPLY nets of a pins file.  Their metal still shields
+// the other nets; only their own value is left at 0.  On a whole chip a supply rail and the filler cells on it are one
+// huge piece, and the SPEF does not contain supply nets.
+static vector<char> groundSkipNet;
+
 inline vector<double> computeGround(const GroundTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes,
                                       const ShapeFinder& findNearby, const Rect& die, bool mirror, int netCount, bool collectStats) {
     vector<double> groundOfNet(netCount, 0.0);
@@ -256,6 +261,8 @@ inline vector<double> computeGround(const GroundTables& tables, const vector<Lay
         for (int shapeId : shapeIds) piecesByRoot[findRoot(shapeId)].push_back(shapeId);
         for (auto& piece : piecesByRoot) {
             vector<int>& memberIds = piece.second;
+            int pieceNet = shapes[memberIds[0]].net;
+            if (pieceNet >= 0 && pieceNet < (int)groundSkipNet.size() && groundSkipNet[pieceNet]) continue;   // supply net (--pins): not needed
             sort(memberIds.begin(), memberIds.end());
             vector<Rect> pieceRects;
             Rect grownBounds{1e300, 1e300, -1e300, -1e300};

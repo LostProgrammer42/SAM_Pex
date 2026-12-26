@@ -489,8 +489,12 @@ def read_def(path):
                                 i += 1
                             elif tk[i] in ("TAPERRULE", "STYLE", "MASK", "SHAPE"):
                                 i += 2
-                            elif tk[i] == "RECT":
-                                a, j = pt(i + 1); b, i = pt(j)
+                            elif tk[i] == "RECT":           # a patch at the last point: RECT ( dx1 dy1 dx2 dy2 ) (DEF 5.8)
+                                a, j = pt(i + 1)                # or RECT ( dx1 dy1 ) ( dx2 dy2 )
+                                if len(a) >= 4:
+                                    b, i = a[2:4], j
+                                else:
+                                    b, i = pt(j)
                                 u = d["dbu"]
                                 steps.append(("rect", x[0] + float(a[0]) / u, x[1] + float(a[1]) / u,
                                               x[0] + float(b[0]) / u, x[1] + float(b[1]) / u))
@@ -518,8 +522,16 @@ def read_def(path):
 
 
 # ------------------------------------------------------------------ output
+def half(twice):
+    """twice a coordinate (an integer) -> the coordinate as text: an integer, or one ending in .5"""
+    if twice < 0:
+        return "-" + half(-twice)
+    return str(twice // 2) if twice % 2 == 0 else f"{twice // 2}.5"
+
+
 class Shapes:
-    def __init__(self, clip=None, vias=True):
+    def __init__(self, clip=None, vias=True, skip_via_nets=()):
+        self.skip_via_nets = set(skip_via_nets)    # nets whose cuts are not written (supply: see --supply-vias)
         self.by_net = defaultdict(list)
         self.vias_of_net = defaultdict(list)       # net -> [(via name, lower layer, x, y)]
         self.via_defs = {}                         # via name -> (cut, lower, upper, w, h)
@@ -528,7 +540,7 @@ class Shapes:
 
     def add_via(self, net, cut, lo, hi, r):
         """a cut (x1, y1, x2, y2) as a DEF via whose pads on lo and hi are the cut itself"""
-        if not self.with_vias:
+        if not self.with_vias or net in self.skip_via_nets:
             return
         if self.clip:
             X1, Y1, X2, Y2 = self.clip
@@ -564,12 +576,14 @@ class Shapes:
                 rs = self.by_net.get(net, [])
                 segs = []
                 for lay, (x1, y1, x2, y2) in rs:
-                    if x2 - x1 >= y2 - y1:          # a rectangle = a flush path along its longer side
-                        yc = (y1 + y2) // 2 if (y1 + y2) % 2 == 0 else (y1 + y2) / 2
-                        segs.append(f"{lay} {y2 - y1} ( {x1} {yc:g} ) ( {x2} {yc:g} )")
+                    # a rectangle = a flush path along its longer side; a centre line on a half unit is written as
+                    # x.5 (never in exponent form, which rounds coordinates past 100 um)
+                    if x2 - x1 >= y2 - y1:
+                        yc = half(y1 + y2)
+                        segs.append(f"{lay} {y2 - y1} ( {x1} {yc} ) ( {x2} {yc} )")
                     else:
-                        xc = (x1 + x2) // 2 if (x1 + x2) % 2 == 0 else (x1 + x2) / 2
-                        segs.append(f"{lay} {x2 - x1} ( {xc:g} {y1} ) ( {xc:g} {y2} )")
+                        xc = half(x1 + x2)
+                        segs.append(f"{lay} {x2 - x1} ( {xc} {y1} ) ( {xc} {y2} )")
                 for name, lo, x, y in self.vias_of_net.get(net, []):
                     segs.append(f"{lo} 0 ( {x} {y} ) {name}")      # placed at the cut's lower-left corner
                 f.write(f"   - {net}\n      + ROUTED " + "\n      NEW ".join(segs) + " ;\n")
@@ -612,7 +626,7 @@ def convert_routed(defpath, layers, tech_lef, cells, out, no_clip=False, no_vias
         _LIBRARIES[key] = (lmap, CellLibrary(cells, lmap))
     lmap, lib = _LIBRARIES[key]
     a = argparse.Namespace(defpath=defpath, tech_lef=tech_lef, cells=cells, out=out, no_clip=no_clip, quiet=True,
-                           no_vias=no_vias, cell_lef=cell_lef or [])
+                           no_vias=no_vias, cell_lef=cell_lef or [], supply_vias=False)
     return routed_mode(a, lmap, lib)
 
 
@@ -626,6 +640,11 @@ def routed_mode(a, lmap, lib=None):
     metals = set(lmap.order)
     pin_net, power_net = {}, {}
     supply = set(lmap.power.values())
+    if not getattr(a, "supply_vias", False):
+        S.skip_via_nets = supply                   # the same set object: nets added to it below are skipped too
+        for net in d["nets"]:                      # (the DEF's power nets are known before any via is added)
+            if net["use"] in ("POWER", "GROUND") or any(inst == "*" for inst, _ in net["conns"]):
+                supply.add(net["name"])
     # wires and vias of the routed nets
     for net in d["nets"]:
         if net["use"] in ("POWER", "GROUND"):
@@ -790,7 +809,7 @@ def complete_mode(a, lmap):
                     name_of[g], pos[g] = cand, rank
                 break
     n = 0
-    S = Shapes(vias=not a.no_vias)
+    S = Shapes(vias=not a.no_vias, skip_via_nets=() if a.supply_vias else set(lmap.power.values()))
     for gid in sorted(set(group)):
         if gid not in name_of:
             n += 1; name_of[gid] = f"n{n}"
@@ -837,6 +856,9 @@ if __name__ == "__main__":
     ap.add_argument("--top", help="top cell of --gds (when it has several)")
     ap.add_argument("--no-clip", action="store_true", help="do not clip to the DEF's DIEAREA")
     ap.add_argument("--no-vias", action="store_true", help="metal only: do not write the cuts as DEF vias")
+    ap.add_argument("--supply-vias", action="store_true",
+                    help="also write the cuts of supply nets (by default they are left out: they add no capacitance, and "
+                         "the SPEF has no supply nets; on a whole chip they are millions of filler-cell contacts)")
     ap.add_argument("--cell-lef", nargs="+", default=[], help="cell LEF files: pin directions for the pins file (routed mode)")
     a = ap.parse_args()
     lmap = LayerMap(a.layers)
