@@ -1,5 +1,5 @@
 // Interlayer.cpp -- coupling between wires on ADJACENT layers from the FastCap2 inter-layer table
-// (Cap_Table_Generator/interlayer_gen.py --write).  Included by Pex_Test.cpp after Quad_Trees.cpp.
+// (Cap_Table_Generator/interlayer_gen.py --write).  Included by Pex_Test.cpp after Pair_Types.cpp.
 //
 // Tech file:   INTERLAYER_FILE <path>      (relative to the tech file's folder)
 //              INTERLAYER ON|OFF           (OFF, or no file: the old eps * overlap area / gap, as before)
@@ -20,7 +20,7 @@
 //   crossing ARM factor (INTERLAYER_ARM_FILE from Cap_Table_Generator/arm_study.py --write; INTERLAYER_ARM ON|OFF,
 //   --arm=on|off): the table's crossing wires run 4 um past the centre on every side.  Real wires often stop
 //   sooner, or end at the crossing (T, L).  C is multiplied by a factor from the four ARMS (how far each wire's
-//   metal, followed through the net's shapes on that layer, runs on past the crossing area).  See ilArmFactor.
+//   metal, followed through the net's shapes on that layer, runs on past the crossing area).  See crossingArmFactor.
 //
 // "Nearest gap" = edge gap to the nearest shape (any net) on that side, on the wire's own layer; "depth" = how many
 // wires continue in a row from there (the next one counts if it is within DEPTH_GAP_MULT x min spacing of the
@@ -35,655 +35,653 @@ static const int IL_MAX_DEPTH = 9;
 static const double IL_OPEN = 1e9;            // the OPEN gap in the parsed tables
 
 // ---------------------------------------------------------------- small helpers
-static double ilLerp(double x, double x0, double x1, double y0, double y1) {
+static double linearInterp(double x, double x0, double x1, double y0, double y1) {
     if (fabs(x1 - x0) < 1e-12) return y0;
-    double f = (x - x0) / (x1 - x0);
-    return y0 + f * (y1 - y0);
+    double fraction = (x - x0) / (x1 - x0);
+    return y0 + fraction * (y1 - y0);
 }
 // piecewise-linear interpolation, clamped at both ends; pts sorted by x
-static double ilInterp(const vector<pair<double, double>>& pts, double x) {
-    if (pts.empty()) return 1.0;
-    if (x <= pts.front().first) return pts.front().second;
-    if (x >= pts.back().first) return pts.back().second;
-    for (size_t i = 1; i < pts.size(); ++i)
-        if (x <= pts[i].first) return ilLerp(x, pts[i - 1].first, pts[i].first, pts[i - 1].second, pts[i].second);
-    return pts.back().second;
+static double piecewiseInterp(const vector<pair<double, double>>& points, double x) {
+    if (points.empty()) return 1.0;
+    if (x <= points.front().first) return points.front().second;
+    if (x >= points.back().first) return points.back().second;
+    for (size_t idx = 1; idx < points.size(); ++idx)
+        if (x <= points[idx].first) return linearInterp(x, points[idx - 1].first, points[idx].first, points[idx - 1].second, points[idx].second);
+    return points.back().second;
 }
 // map a gap in um (IL_OPEN = open) to the interpolation coordinate: finite gaps as they are, open at IL_OPEN_GAP
-static double ilGapX(double g) { return g >= IL_OPEN / 2 ? IL_OPEN_GAP : min(g, IL_OPEN_GAP); }
+static double gapCoordinate(double gap) { return gap >= IL_OPEN / 2 ? IL_OPEN_GAP : min(gap, IL_OPEN_GAP); }
 
-static double ilCombine(double f1, double f2, double k) {
-    double a = f1 - 1, b = f2 - 1;
-    return 1 + a + b + k * a * b;
+static double combineSideFactors(double factor1, double factor2, double interaction) {
+    double excess1 = factor1 - 1, excess2 = factor2 - 1;
+    return 1 + excess1 + excess2 + interaction * excess1 * excess2;
 }
 
 // ---------------------------------------------------------------- tables
-struct ILSidePhi {                                   // phi for one side of one layer (A = lower, B = upper)
+struct SidePhiTable {                                   // phi for one side of one layer (A = lower, B = upper)
     vector<double> gaps;                             // finite gaps, sorted (um)
-    vector<vector<pair<double, double>>> dep;        // per gap: (depth, phi), sorted by depth
-    double open = 1.0;
-    map<double, vector<pair<double, double>>> phiw;  // width -> (gapX, phi) incl. open at IL_OPEN_GAP, depth 3
-    double wmin = 0;                                 // the layer's minimum width (the PHI tables' width)
+    vector<vector<pair<double, double>>> phiByDepth;        // per gap: (depth, phi), sorted by depth
+    double phiOpen = 1.0;
+    map<double, vector<pair<double, double>>> widePhiByWidth;  // width -> (gapX, phi) incl. open at IL_OPEN_GAP, depth 3
+    double minWidth = 0;                                 // the layer's minimum width (the PHI tables' width)
 };
 
-struct ILArmCurve { vector<double> a, one, sym; };   // arm grid (um, without ref), alpha one arm short / both
+struct ArmCurve { vector<double> arms, oneArmShort, bothArmsShort; };   // arm grid (um, without ref), alpha one arm short / both
 
-struct ILArm {                   // arm factors of one layer pair (env 0 = OPEN, 1 = FULL, 2 = CUT)
-    bool ok = false;
-    double half = 4.0;           // the table's wires run to +-half um from the crossing centre
-    double k0[3] = {1, 1, 1}, k1[3] = {0, 0, 0};
-    ILArmCurve c[2][3];          // [wire A / B][env]
+struct ArmFactorTable {                   // arm factors of one layer pair (env 0 = OPEN, 1 = FULL, 2 = CUT)
+    bool loaded = false;
+    double tableHalfLength = 4.0;           // the table's wires run to +-half um from the crossing centre
+    double combineK0[3] = {1, 1, 1}, combineK1[3] = {0, 0, 0};
+    ArmCurve curves[2][3];          // [wire A / B][env]
 };
 
-struct ILCross {
-    ILArm arm;
-    double k = 0;
-    vector<double> wA, wB;
-    vector<vector<double>> c0;   // [iA][iB]
-    ILSidePhi side[2];
+struct CrossingTable {
+    ArmFactorTable armTable;
+    double sideInteraction = 0;
+    vector<double> widthsA, widthsB;
+    vector<vector<double>> c0ByWidths;   // [iA][iB]
+    SidePhiTable sidePhi[2];
 };
 
-struct ILGrid {                  // psi over (gap on A's layer, gap on B's layer), as gapX
-    vector<double> ga, gb;
-    vector<vector<double>> v;
-    double at(double xa, double xb) const;
+struct PsiGrid {                  // psi over (gap on A's layer, gap on B's layer), as gapX
+    vector<double> gapsA, gapsB;
+    vector<vector<double>> values;
+    double valueAt(double gapA, double gapB) const;
 };
 
-struct ILPar {
-    vector<pair<double, double>> K;                          // (e, k)
-    map<pair<double, double>, vector<pair<double, double>>> c0;   // (wA, wB) -> (e, C0 fF/um)
-    map<double, ILGrid> toward, away;                        // e -> grid
-    double eMax = 1.0;
+struct ParallelTable {
+    vector<pair<double, double>> interactionByGap;                          // (e, k)
+    map<pair<double, double>, vector<pair<double, double>>> c0ByWidths;   // (wA, wB) -> (e, C0 fF/um)
+    map<double, PsiGrid> psiToward, psiAway;                        // e -> grid
+    double maxEdgeGap = 1.0;
 };
 
-struct ILTables {
-    map<pair<int, int>, ILCross> cross;   // (lower layer index, upper)
-    map<pair<int, int>, ILPar> par;
+struct InterlayerTables {
+    map<pair<int, int>, CrossingTable> crossing;   // (lower layer index, upper)
+    map<pair<int, int>, ParallelTable> parallel;
     bool loaded = false;
     bool armOn = false;                   // INTERLAYER_ARM ON and the arm file loaded
 };
 
-double ILGrid::at(double xa, double xb) const {
-    auto bracket = [](const vector<double>& g, double x, size_t& i0, double& f) {
-        if (g.size() == 1 || x <= g.front()) { i0 = 0; f = 0; return; }
-        if (x >= g.back()) { i0 = g.size() - 2; f = 1; return; }
-        i0 = 0;
-        while (i0 + 2 < g.size() && x > g[i0 + 1]) ++i0;
-        f = (x - g[i0]) / (g[i0 + 1] - g[i0]);
+double PsiGrid::valueAt(double gapA, double gapB) const {
+    auto bracketCell = [](const vector<double>& grid, double value, size_t& lowIdx, double& fraction) {
+        if (grid.size() == 1 || value <= grid.front()) { lowIdx = 0; fraction = 0; return; }
+        if (value >= grid.back()) { lowIdx = grid.size() - 2; fraction = 1; return; }
+        lowIdx = 0;
+        while (lowIdx + 2 < grid.size() && value > grid[lowIdx + 1]) ++lowIdx;
+        fraction = (value - grid[lowIdx]) / (grid[lowIdx + 1] - grid[lowIdx]);
     };
-    size_t i, j; double fa, fb;
-    bracket(ga, xa, i, fa); bracket(gb, xb, j, fb);
-    size_t i1 = min(i + 1, ga.size() - 1), j1 = min(j + 1, gb.size() - 1);
-    double v00 = v[i][j], v01 = v[i][j1], v10 = v[i1][j], v11 = v[i1][j1];
-    return (1 - fa) * ((1 - fb) * v00 + fb * v01) + fa * ((1 - fb) * v10 + fb * v11);
+    size_t idxA, idxB; double fracA, fracB;
+    bracketCell(gapsA, gapA, idxA, fracA); bracketCell(gapsB, gapB, idxB, fracB);
+    size_t nextA = min(idxA + 1, gapsA.size() - 1), nextB = min(idxB + 1, gapsB.size() - 1);
+    double v00 = values[idxA][idxB], v01 = values[idxA][nextB], v10 = values[nextA][idxB], v11 = values[nextA][nextB];
+    return (1 - fracA) * ((1 - fracB) * v00 + fracB * v01) + fracA * ((1 - fracB) * v10 + fracB * v11);
 }
 
 // ---------------------------------------------------------------- parsing
-static bool ilParseGap(const string& s, double& g) {
-    if (s == "OPEN") { g = IL_OPEN; return true; }
-    char* e = nullptr; g = strtod(s.c_str(), &e); return e && *e == 0 && g > 0;
+static bool parseGapValue(const string& text, double& gap) {
+    if (text == "OPEN") { gap = IL_OPEN; return true; }
+    char* parseEnd = nullptr; gap = strtod(text.c_str(), &parseEnd); return parseEnd && *parseEnd == 0 && gap > 0;
 }
 
-inline bool loadInterlayer(const string& path, const vector<Layer>& layers, ILTables& T) {
-    ifstream f(path);
-    if (!f) { fprintf(stderr, "error: cannot open INTERLAYER_FILE '%s'\n", path.c_str()); return false; }
-    auto lidx = [&](const string& n) { for (size_t i = 0; i < layers.size(); ++i) if (layers[i].name == n) return (int)i; return -1; };
-    string line; int ln = 0;
-    ILCross* xc = nullptr; ILPar* pc = nullptr; int curLo = -1;
+inline bool loadInterlayer(const string& path, const vector<Layer>& layers, InterlayerTables& tables) {
+    ifstream file(path);
+    if (!file) { fprintf(stderr, "error: cannot open INTERLAYER_FILE '%s'\n", path.c_str()); return false; }
+    auto layerIdxOf = [&](const string& name) { for (size_t idx = 0; idx < layers.size(); ++idx) if (layers[idx].name == name) return (int)idx; return -1; };
+    string line; int lineNumber = 0;
+    CrossingTable* crossTable = nullptr; ParallelTable* parTable = nullptr; int lowerLayer = -1;
     // temporary per-table collections
-    map<double, vector<pair<double, double>>> phiTmp[2];
-    map<double, map<double, double>> psiT, psiA;   // keyed by e, then encoded (ga,gb)
-    map<double, vector<array<double, 3>>> psiRowsT, psiRowsA;
-    vector<array<double, 3>> c0x;
-    auto fail = [&](const string& m) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), ln, m.c_str()); return false; };
-    auto buildGrid = [](const vector<array<double, 3>>& rows, ILGrid& g) {
-        set<double> sa, sb;
-        for (auto& r : rows) { sa.insert(r[0]); sb.insert(r[1]); }
-        g.ga.assign(sa.begin(), sa.end()); g.gb.assign(sb.begin(), sb.end());
-        g.v.assign(g.ga.size(), vector<double>(g.gb.size(), NAN));
-        for (auto& r : rows) {
-            size_t i = lower_bound(g.ga.begin(), g.ga.end(), r[0]) - g.ga.begin();
-            size_t j = lower_bound(g.gb.begin(), g.gb.end(), r[1]) - g.gb.begin();
-            g.v[i][j] = r[2];
+    map<double, vector<pair<double, double>>> phiRows[2];
+    map<double, map<double, double>> unusedPsiToward, unusedPsiAway;   // keyed by e, then encoded (ga,gb)
+    map<double, vector<array<double, 3>>> psiTowardRows, psiAwayRows;
+    vector<array<double, 3>> crossC0Rows;
+    auto fail = [&](const string& message) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNumber, message.c_str()); return false; };
+    auto buildPsiGrid = [](const vector<array<double, 3>>& rows, PsiGrid& grid) {
+        set<double> firstAxis, secondAxis;
+        for (auto& row : rows) { firstAxis.insert(row[0]); secondAxis.insert(row[1]); }
+        grid.gapsA.assign(firstAxis.begin(), firstAxis.end()); grid.gapsB.assign(secondAxis.begin(), secondAxis.end());
+        grid.values.assign(grid.gapsA.size(), vector<double>(grid.gapsB.size(), NAN));
+        for (auto& row : rows) {
+            size_t idx = lower_bound(grid.gapsA.begin(), grid.gapsA.end(), row[0]) - grid.gapsA.begin();
+            size_t idx2 = lower_bound(grid.gapsB.begin(), grid.gapsB.end(), row[1]) - grid.gapsB.begin();
+            grid.values[idx][idx2] = row[2];
         }
-        for (auto& row : g.v) for (double x : row) if (std::isnan(x)) return false;
+        for (auto& gridRow : grid.values) for (double value : gridRow) if (std::isnan(value)) return false;
         return true;
     };
-    while (getline(f, line)) {
-        ++ln;
-        size_t h = line.find('#');
-        if (h != string::npos) line.erase(h);
-        istringstream ss(line);
-        string kw;
-        if (!(ss >> kw)) continue;
-        if (kw == "XTABLE" || kw == "PTABLE") {
-            string lo, hi;
-            if (!(ss >> lo >> hi)) return fail("expected: " + kw + " <lower> <upper>");
-            int a = lidx(lo), b = lidx(hi);
-            if (a < 0 || b < 0) return fail("unknown layer in " + kw + " " + lo + " " + hi);
-            if (b != a + 1) return fail(kw + " " + lo + " " + hi + ": layers are not adjacent in the tech file");
-            curLo = a;
-            if (kw == "XTABLE") { xc = &T.cross[{a, b}]; pc = nullptr; phiTmp[0].clear(); phiTmp[1].clear(); c0x.clear(); }
-            else { pc = &T.par[{a, b}]; xc = nullptr; psiRowsT.clear(); psiRowsA.clear(); }
-        } else if (kw == "END") {
-            if (xc) {
-                set<double> sa, sb;
-                for (auto& r : c0x) { sa.insert(r[0]); sb.insert(r[1]); }
-                xc->wA.assign(sa.begin(), sa.end()); xc->wB.assign(sb.begin(), sb.end());
-                xc->c0.assign(xc->wA.size(), vector<double>(xc->wB.size(), NAN));
-                for (auto& r : c0x) {
-                    size_t i = lower_bound(xc->wA.begin(), xc->wA.end(), r[0]) - xc->wA.begin();
-                    size_t j = lower_bound(xc->wB.begin(), xc->wB.end(), r[1]) - xc->wB.begin();
-                    xc->c0[i][j] = r[2];
+    while (getline(file, line)) {
+        ++lineNumber;
+        size_t commentStart = line.find('#');
+        if (commentStart != string::npos) line.erase(commentStart);
+        istringstream lineStream(line);
+        string keyword;
+        if (!(lineStream >> keyword)) continue;
+        if (keyword == "XTABLE" || keyword == "PTABLE") {
+            string lowerName, upperName;
+            if (!(lineStream >> lowerName >> upperName)) return fail("expected: " + keyword + " <lower> <upper>");
+            int lowerIdx = layerIdxOf(lowerName), upperIdx = layerIdxOf(upperName);
+            if (lowerIdx < 0 || upperIdx < 0) return fail("unknown layer in " + keyword + " " + lowerName + " " + upperName);
+            if (upperIdx != lowerIdx + 1) return fail(keyword + " " + lowerName + " " + upperName + ": layers are not adjacent in the tech file");
+            lowerLayer = lowerIdx;
+            if (keyword == "XTABLE") { crossTable = &tables.crossing[{lowerIdx, upperIdx}]; parTable = nullptr; phiRows[0].clear(); phiRows[1].clear(); crossC0Rows.clear(); }
+            else { parTable = &tables.parallel[{lowerIdx, upperIdx}]; crossTable = nullptr; psiTowardRows.clear(); psiAwayRows.clear(); }
+        } else if (keyword == "END") {
+            if (crossTable) {
+                set<double> firstAxis, secondAxis;
+                for (auto& row : crossC0Rows) { firstAxis.insert(row[0]); secondAxis.insert(row[1]); }
+                crossTable->widthsA.assign(firstAxis.begin(), firstAxis.end()); crossTable->widthsB.assign(secondAxis.begin(), secondAxis.end());
+                crossTable->c0ByWidths.assign(crossTable->widthsA.size(), vector<double>(crossTable->widthsB.size(), NAN));
+                for (auto& row : crossC0Rows) {
+                    size_t idx = lower_bound(crossTable->widthsA.begin(), crossTable->widthsA.end(), row[0]) - crossTable->widthsA.begin();
+                    size_t idx2 = lower_bound(crossTable->widthsB.begin(), crossTable->widthsB.end(), row[1]) - crossTable->widthsB.begin();
+                    crossTable->c0ByWidths[idx][idx2] = row[2];
                 }
-                for (auto& row : xc->c0) for (double x : row) if (std::isnan(x)) return fail("XTABLE: C0 grid is not complete");
-                for (int s = 0; s < 2; ++s) {
-                    ILSidePhi& P = xc->side[s];
-                    P.wmin = layers[curLo + s].defWidth;
-                    for (auto& kv : phiTmp[s]) {
-                        auto v = kv.second; sort(v.begin(), v.end());
-                        if (kv.first >= IL_OPEN / 2) { P.open = v.front().second; continue; }
-                        P.gaps.push_back(kv.first); P.dep.push_back(v);
+                for (auto& gridRow : crossTable->c0ByWidths) for (double value : gridRow) if (std::isnan(value)) return fail("XTABLE: C0 grid is not complete");
+                for (int side = 0; side < 2; ++side) {
+                    SidePhiTable& sidePhi = crossTable->sidePhi[side];
+                    sidePhi.minWidth = layers[lowerLayer + side].defaultWidth;
+                    for (auto& entry : phiRows[side]) {
+                        auto rowsByDepth = entry.second; sort(rowsByDepth.begin(), rowsByDepth.end());
+                        if (entry.first >= IL_OPEN / 2) { sidePhi.phiOpen = rowsByDepth.front().second; continue; }
+                        sidePhi.gaps.push_back(entry.first); sidePhi.phiByDepth.push_back(rowsByDepth);
                     }
-                    if (P.gaps.empty()) return fail("XTABLE: no PHI rows for side " + string(s ? "B" : "A"));
-                    for (auto& kv : P.phiw) sort(kv.second.begin(), kv.second.end());
+                    if (sidePhi.gaps.empty()) return fail("XTABLE: no PHI rows for side " + string(side ? "B" : "A"));
+                    for (auto& entry : sidePhi.widePhiByWidth) sort(entry.second.begin(), entry.second.end());
                 }
             }
-            if (pc) {
-                sort(pc->K.begin(), pc->K.end());
-                for (auto& kv : pc->c0) sort(kv.second.begin(), kv.second.end());
-                for (auto& kv : psiRowsT) if (!buildGrid(kv.second, pc->toward[kv.first])) return fail("PTABLE: incomplete TOWARD grid");
-                for (auto& kv : psiRowsA) if (!buildGrid(kv.second, pc->away[kv.first])) return fail("PTABLE: incomplete AWAY grid");
-                if (pc->toward.empty() || pc->c0.empty() || pc->K.empty()) return fail("PTABLE without K, C0 or PSI lines");
-                pc->eMax = pc->toward.rbegin()->first;
+            if (parTable) {
+                sort(parTable->interactionByGap.begin(), parTable->interactionByGap.end());
+                for (auto& entry : parTable->c0ByWidths) sort(entry.second.begin(), entry.second.end());
+                for (auto& entry : psiTowardRows) if (!buildPsiGrid(entry.second, parTable->psiToward[entry.first])) return fail("PTABLE: incomplete TOWARD grid");
+                for (auto& entry : psiAwayRows) if (!buildPsiGrid(entry.second, parTable->psiAway[entry.first])) return fail("PTABLE: incomplete AWAY grid");
+                if (parTable->psiToward.empty() || parTable->c0ByWidths.empty() || parTable->interactionByGap.empty()) return fail("PTABLE without K, C0 or PSI lines");
+                parTable->maxEdgeGap = parTable->psiToward.rbegin()->first;
             }
-            xc = nullptr; pc = nullptr;
-        } else if (xc) {
-            if (kw == "K") { if (!(ss >> xc->k)) return fail("expected: K <k>"); }
-            else if (kw == "C0") {
-                double a, b, c; if (!(ss >> a >> b >> c) || !(c > 0)) return fail("expected: C0 <wA> <wB> <fF>");
-                c0x.push_back({a, b, c});
-            } else if (kw == "PHI") {
-                string sd, gs; double dep, phi;
-                if (!(ss >> sd >> gs >> dep >> phi) || (sd != "A" && sd != "B")) return fail("expected: PHI A|B <gap|OPEN> <depth> <phi>");
-                double g; if (!ilParseGap(gs, g)) return fail("bad gap '" + gs + "'");
-                phiTmp[sd == "B"][g].push_back({dep, phi});
-            } else if (kw == "PHIW") {
-                string sd, gs; double w, phi;
-                if (!(ss >> sd >> w >> gs >> phi) || (sd != "A" && sd != "B")) return fail("expected: PHIW A|B <width> <gap|OPEN> <phi>");
-                double g; if (!ilParseGap(gs, g)) return fail("bad gap '" + gs + "'");
-                xc->side[sd == "B"].phiw[w].push_back({ilGapX(g), phi});
-            } else return fail("unknown keyword '" + kw + "' in XTABLE");
-        } else if (pc) {
-            if (kw == "K") { double e, k; if (!(ss >> e >> k)) return fail("expected: K <e> <k>"); pc->K.push_back({e, k}); }
-            else if (kw == "C0") {
-                double a, b, e, c; if (!(ss >> a >> b >> e >> c) || !(c > 0)) return fail("expected: C0 <wA> <wB> <e> <fF/um>");
-                pc->c0[{a, b}].push_back({e, c});
-            } else if (kw == "PSI") {
-                double e, ga, gb, v; string dr, sa, sb;
-                if (!(ss >> e >> dr >> sa >> sb >> v)) return fail("expected: PSI <e> TOWARD|AWAY <gapA> <gapB> <psi>");
-                if (!ilParseGap(sa, ga) || !ilParseGap(sb, gb)) return fail("bad gap in PSI line");
-                if (dr == "TOWARD") psiRowsT[e].push_back({ilGapX(ga), ilGapX(gb), v});
-                else if (dr == "AWAY") psiRowsA[e].push_back({ilGapX(ga), ilGapX(gb), v});
+            crossTable = nullptr; parTable = nullptr;
+        } else if (crossTable) {
+            if (keyword == "K") { if (!(lineStream >> crossTable->sideInteraction)) return fail("expected: K <k>"); }
+            else if (keyword == "C0") {
+                double widthA, widthB, c0Value; if (!(lineStream >> widthA >> widthB >> c0Value) || !(c0Value > 0)) return fail("expected: C0 <wA> <wB> <fF>");
+                crossC0Rows.push_back({widthA, widthB, c0Value});
+            } else if (keyword == "PHI") {
+                string sideText, gapText; double depth, phiValue;
+                if (!(lineStream >> sideText >> gapText >> depth >> phiValue) || (sideText != "A" && sideText != "B")) return fail("expected: PHI A|B <gap|OPEN> <depth> <phi>");
+                double gap; if (!parseGapValue(gapText, gap)) return fail("bad gap '" + gapText + "'");
+                phiRows[sideText == "B"][gap].push_back({depth, phiValue});
+            } else if (keyword == "PHIW") {
+                string sideText, gapText; double width, phiValue;
+                if (!(lineStream >> sideText >> width >> gapText >> phiValue) || (sideText != "A" && sideText != "B")) return fail("expected: PHIW A|B <width> <gap|OPEN> <phi>");
+                double gap; if (!parseGapValue(gapText, gap)) return fail("bad gap '" + gapText + "'");
+                crossTable->sidePhi[sideText == "B"].widePhiByWidth[width].push_back({gapCoordinate(gap), phiValue});
+            } else return fail("unknown keyword '" + keyword + "' in XTABLE");
+        } else if (parTable) {
+            if (keyword == "K") { double edgeGap, interaction; if (!(lineStream >> edgeGap >> interaction)) return fail("expected: K <e> <k>"); parTable->interactionByGap.push_back({edgeGap, interaction}); }
+            else if (keyword == "C0") {
+                double widthA, widthB, edgeGap, c0Value; if (!(lineStream >> widthA >> widthB >> edgeGap >> c0Value) || !(c0Value > 0)) return fail("expected: C0 <wA> <wB> <e> <fF/um>");
+                parTable->c0ByWidths[{widthA, widthB}].push_back({edgeGap, c0Value});
+            } else if (keyword == "PSI") {
+                double edgeGap, gapA, gapB, psiValue; string direction, gapAText, gapBText;
+                if (!(lineStream >> edgeGap >> direction >> gapAText >> gapBText >> psiValue)) return fail("expected: PSI <e> TOWARD|AWAY <gapA> <gapB> <psi>");
+                if (!parseGapValue(gapAText, gapA) || !parseGapValue(gapBText, gapB)) return fail("bad gap in PSI line");
+                if (direction == "TOWARD") psiTowardRows[edgeGap].push_back({gapCoordinate(gapA), gapCoordinate(gapB), psiValue});
+                else if (direction == "AWAY") psiAwayRows[edgeGap].push_back({gapCoordinate(gapA), gapCoordinate(gapB), psiValue});
                 else return fail("PSI direction must be TOWARD or AWAY");
-            } else return fail("unknown keyword '" + kw + "' in PTABLE");
-        } else return fail("'" + kw + "' outside an XTABLE / PTABLE block");
+            } else return fail("unknown keyword '" + keyword + "' in PTABLE");
+        } else return fail("'" + keyword + "' outside an XTABLE / PTABLE block");
     }
-    T.loaded = true;
+    tables.loaded = true;
     return true;
 }
 
 // ---------------------------------------------------------------- arm file
-inline bool loadInterlayerArm(const string& path, const vector<Layer>& layers, ILTables& T) {
-    ifstream f(path);
-    if (!f) { fprintf(stderr, "error: cannot open INTERLAYER_ARM_FILE '%s'\n", path.c_str()); return false; }
-    auto lidx = [&](const string& n) { for (size_t i = 0; i < layers.size(); ++i) if (layers[i].name == n) return (int)i; return -1; };
-    auto envIdx = [](const string& s) { return s == "OPEN" ? 0 : s == "FULL" ? 1 : s == "CUT" ? 2 : -1; };
-    string line; int ln = 0;
-    ILArm* A = nullptr;
-    map<double, array<double, 2>> tmp[2][3];   // arm -> (one, sym)
-    auto fail = [&](const string& m) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), ln, m.c_str()); return false; };
-    int blocks = 0;
-    while (getline(f, line)) {
-        ++ln;
-        size_t h = line.find('#');
-        if (h != string::npos) line.erase(h);
-        istringstream ss(line);
-        string kw;
-        if (!(ss >> kw)) continue;
-        if (kw == "ARMTABLE") {
-            string lo, hi;
-            if (!(ss >> lo >> hi)) return fail("expected: ARMTABLE <lower> <upper>");
-            int a = lidx(lo), b = lidx(hi);
-            if (a < 0 || b < 0 || b != a + 1) return fail("ARMTABLE " + lo + " " + hi + ": unknown or not adjacent layers");
-            auto it = T.cross.find({a, b});
-            if (it == T.cross.end()) return fail("ARMTABLE " + lo + " " + hi + ": no crossing table (XTABLE) for this pair");
-            A = &it->second.arm;
-            for (auto& w : tmp) for (auto& e : w) e.clear();
-        } else if (kw == "END") {
-            if (!A) return fail("END without ARMTABLE");
-            for (int w = 0; w < 2; ++w)
-                for (int e = 0; e < 3; ++e) {
-                    ILArmCurve& C = A->c[w][e];
-                    C = ILArmCurve();
-                    for (auto& kv : tmp[w][e]) {
-                        if (std::isnan(kv.second[0]) || std::isnan(kv.second[1])) return fail("ONE and SYM must both be given for every arm");
-                        C.a.push_back(kv.first); C.one.push_back(kv.second[0]); C.sym.push_back(kv.second[1]);
+inline bool loadInterlayerArm(const string& path, const vector<Layer>& layers, InterlayerTables& tables) {
+    ifstream file(path);
+    if (!file) { fprintf(stderr, "error: cannot open INTERLAYER_ARM_FILE '%s'\n", path.c_str()); return false; }
+    auto layerIdxOf = [&](const string& name) { for (size_t idx = 0; idx < layers.size(); ++idx) if (layers[idx].name == name) return (int)idx; return -1; };
+    auto envIndexOf = [](const string& envText) { return envText == "OPEN" ? 0 : envText == "FULL" ? 1 : envText == "CUT" ? 2 : -1; };
+    string line; int lineNumber = 0;
+    ArmFactorTable* armTable = nullptr;
+    map<double, array<double, 2>> armRows[2][3];   // arm -> (one, sym)
+    auto fail = [&](const string& message) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNumber, message.c_str()); return false; };
+    int blockCount = 0;
+    while (getline(file, line)) {
+        ++lineNumber;
+        size_t commentStart = line.find('#');
+        if (commentStart != string::npos) line.erase(commentStart);
+        istringstream lineStream(line);
+        string keyword;
+        if (!(lineStream >> keyword)) continue;
+        if (keyword == "ARMTABLE") {
+            string lowerName, upperName;
+            if (!(lineStream >> lowerName >> upperName)) return fail("expected: ARMTABLE <lower> <upper>");
+            int lowerIdx = layerIdxOf(lowerName), upperIdx = layerIdxOf(upperName);
+            if (lowerIdx < 0 || upperIdx < 0 || upperIdx != lowerIdx + 1) return fail("ARMTABLE " + lowerName + " " + upperName + ": unknown or not adjacent layers");
+            auto crossIt = tables.crossing.find({lowerIdx, upperIdx});
+            if (crossIt == tables.crossing.end()) return fail("ARMTABLE " + lowerName + " " + upperName + ": no crossing table (XTABLE) for this pair");
+            armTable = &crossIt->second.armTable;
+            for (auto& wireRows : armRows) for (auto& envRows : wireRows) envRows.clear();
+        } else if (keyword == "END") {
+            if (!armTable) return fail("END without ARMTABLE");
+            for (int wire = 0; wire < 2; ++wire)
+                for (int env = 0; env < 3; ++env) {
+                    ArmCurve& curve = armTable->curves[wire][env];
+                    curve = ArmCurve();
+                    for (auto& entry : armRows[wire][env]) {
+                        if (std::isnan(entry.second[0]) || std::isnan(entry.second[1])) return fail("ONE and SYM must both be given for every arm");
+                        curve.arms.push_back(entry.first); curve.oneArmShort.push_back(entry.second[0]); curve.bothArmsShort.push_back(entry.second[1]);
                     }
-                    if (C.a.size() < 2) return fail("ARMTABLE needs ONE / SYM rows for A and B, OPEN, FULL and CUT");
+                    if (curve.arms.size() < 2) return fail("ARMTABLE needs ONE / SYM rows for A and B, OPEN, FULL and CUT");
                 }
-            A->ok = true; A = nullptr; ++blocks;
-        } else if (!A) {
-            return fail("'" + kw + "' outside an ARMTABLE block");
-        } else if (kw == "HALF") {
-            if (!(ss >> A->half) || A->half <= 0) return fail("expected: HALF <um>");
-        } else if (kw == "K") {
-            string env; double k0, k1;
-            if (!(ss >> env >> k0 >> k1) || envIdx(env) < 0) return fail("expected: K OPEN|FULL|CUT <k0> <k1>");
-            A->k0[envIdx(env)] = k0; A->k1[envIdx(env)] = k1;
-        } else if (kw == "ONE" || kw == "SYM") {
-            string w, env; double arm, v;
-            if (!(ss >> w >> env >> arm >> v) || (w != "A" && w != "B") || envIdx(env) < 0 || arm < 0 || v <= 0)
-                return fail("expected: " + kw + " A|B OPEN|FULL|CUT <arm> <alpha>");
-            auto& slot = tmp[w == "B"][envIdx(env)][arm];
-            if (slot[0] == 0 && slot[1] == 0) slot = {NAN, NAN};
-            slot[kw == "SYM"] = v;
-        } else return fail("unknown keyword '" + kw + "' in ARMTABLE");
+            armTable->loaded = true; armTable = nullptr; ++blockCount;
+        } else if (!armTable) {
+            return fail("'" + keyword + "' outside an ARMTABLE block");
+        } else if (keyword == "HALF") {
+            if (!(lineStream >> armTable->tableHalfLength) || armTable->tableHalfLength <= 0) return fail("expected: HALF <um>");
+        } else if (keyword == "K") {
+            string envName; double combineK0, combineK1;
+            if (!(lineStream >> envName >> combineK0 >> combineK1) || envIndexOf(envName) < 0) return fail("expected: K OPEN|FULL|CUT <k0> <k1>");
+            armTable->combineK0[envIndexOf(envName)] = combineK0; armTable->combineK1[envIndexOf(envName)] = combineK1;
+        } else if (keyword == "ONE" || keyword == "SYM") {
+            string wireName, envName; double armValue, alpha;
+            if (!(lineStream >> wireName >> envName >> armValue >> alpha) || (wireName != "A" && wireName != "B") || envIndexOf(envName) < 0 || armValue < 0 || alpha <= 0)
+                return fail("expected: " + keyword + " A|B OPEN|FULL|CUT <arm> <alpha>");
+            auto& rowSlot = armRows[wireName == "B"][envIndexOf(envName)][armValue];
+            if (rowSlot[0] == 0 && rowSlot[1] == 0) rowSlot = {NAN, NAN};
+            rowSlot[keyword == "SYM"] = alpha;
+        } else return fail("unknown keyword '" + keyword + "' in ARMTABLE");
     }
-    if (A) return fail("ARMTABLE without END");
-    if (!blocks) return fail("no ARMTABLE blocks");
+    if (armTable) return fail("ARMTABLE without END");
+    if (!blockCount) return fail("no ARMTABLE blocks");
     return true;
 }
 
 // ---------------------------------------------------------------- lookups
 // phi of one side: gap g (um, IL_OPEN = open), depth, wire width w
-static double ilPhi(const ILSidePhi& P, double g, int depth, double w) {
-    auto depthAt = [&](size_t gi, double d) {   // phi at a gap row and depth; depths outside the row: s-row ratio
-        const auto& row = P.dep[gi];
-        if (d >= row.front().first && d <= row.back().first) return ilInterp(row, d);
-        double d0 = d < row.front().first ? row.front().first : row.back().first;
-        double v0 = ilInterp(row, d0);
-        const auto& r0 = P.dep[0];
-        double ratio = ilInterp(r0, d) / ilInterp(r0, d0);
-        return v0 * ratio;
+static double phiOfSide(const SidePhiTable& table, double gap, int depth, double width) {
+    auto phiAtDepthRow = [&](size_t gapRow, double atDepth) {   // phi at a gap row and depth; depths outside the row: s-row ratio
+        const auto& depthRow = table.phiByDepth[gapRow];
+        if (atDepth >= depthRow.front().first && atDepth <= depthRow.back().first) return piecewiseInterp(depthRow, atDepth);
+        double edgeDepth = atDepth < depthRow.front().first ? depthRow.front().first : depthRow.back().first;
+        double edgeValue = piecewiseInterp(depthRow, edgeDepth);
+        const auto& firstRow = table.phiByDepth[0];
+        double ratio = piecewiseInterp(firstRow, atDepth) / piecewiseInterp(firstRow, edgeDepth);
+        return edgeValue * ratio;
     };
-    double base, base3;
-    double x = ilGapX(g);
-    double gLast = P.gaps.back();
-    if (x >= IL_OPEN_GAP) { base = base3 = P.open; }
-    else if (x > gLast) {                       // between the widest finite gap and OPEN: interpolate, depth 3 only
-        double v = ilLerp(x, gLast, IL_OPEN_GAP, depthAt(P.gaps.size() - 1, 3), P.open);
-        base = base3 = v;
+    double phiAtDepth, phiAtDepth3;
+    double gapX = gapCoordinate(gap);
+    double widestGap = table.gaps.back();
+    if (gapX >= IL_OPEN_GAP) { phiAtDepth = phiAtDepth3 = table.phiOpen; }
+    else if (gapX > widestGap) {                       // between the widest finite gap and OPEN: interpolate, depth 3 only
+        double value = linearInterp(gapX, widestGap, IL_OPEN_GAP, phiAtDepthRow(table.gaps.size() - 1, 3), table.phiOpen);
+        phiAtDepth = phiAtDepth3 = value;
     } else {
-        size_t i = 0;
-        while (i + 1 < P.gaps.size() && x > P.gaps[i + 1]) ++i;
-        size_t i1 = min(i + 1, P.gaps.size() - 1);
-        double f = (i1 == i || x <= P.gaps[i]) ? 0 : (x - P.gaps[i]) / (P.gaps[i1] - P.gaps[i]);
-        base = (1 - f) * depthAt(i, depth) + f * depthAt(i1, depth);
-        base3 = (1 - f) * depthAt(i, 3) + f * depthAt(i1, 3);
+        size_t idx = 0;
+        while (idx + 1 < table.gaps.size() && gapX > table.gaps[idx + 1]) ++idx;
+        size_t nextIdx = min(idx + 1, table.gaps.size() - 1);
+        double fraction = (nextIdx == idx || gapX <= table.gaps[idx]) ? 0 : (gapX - table.gaps[idx]) / (table.gaps[nextIdx] - table.gaps[idx]);
+        phiAtDepth = (1 - fraction) * phiAtDepthRow(idx, depth) + fraction * phiAtDepthRow(nextIdx, depth);
+        phiAtDepth3 = (1 - fraction) * phiAtDepthRow(idx, 3) + fraction * phiAtDepthRow(nextIdx, 3);
     }
-    if (P.phiw.empty() || w <= P.wmin * 1.0001) return base;
+    if (table.widePhiByWidth.empty() || width <= table.minWidth * 1.0001) return phiAtDepth;
     // wide wire: PHIW(w, g) at depth 3, interpolated in log(width) from the minimum width (where PHIW = phi(g, 3))
-    vector<pair<double, double>> byW{{log(P.wmin), base3}};
-    for (auto& kv : P.phiw) {
-        vector<pair<double, double>> pts = kv.second;
-        pts.insert(pts.begin(), {P.gaps.front(), 1.0});   // at the reference gap the factor is 1 by definition
-        sort(pts.begin(), pts.end());
-        byW.push_back({log(kv.first), ilInterp(pts, x)});
+    vector<pair<double, double>> byLogWidth{{log(table.minWidth), phiAtDepth3}};
+    for (auto& entry : table.widePhiByWidth) {
+        vector<pair<double, double>> points = entry.second;
+        points.insert(points.begin(), {table.gaps.front(), 1.0});   // at the reference gap the factor is 1 by definition
+        sort(points.begin(), points.end());
+        byLogWidth.push_back({log(entry.first), piecewiseInterp(points, gapX)});
     }
-    sort(byW.begin(), byW.end());
-    double phiw3 = ilInterp(byW, log(w));
-    return base3 > 0 ? phiw3 * base / base3 : base;
+    sort(byLogWidth.begin(), byLogWidth.end());
+    double widePhi3 = piecewiseInterp(byLogWidth, log(width));
+    return phiAtDepth3 > 0 ? widePhi3 * phiAtDepth / phiAtDepth3 : phiAtDepth;
 }
 
-static double ilC0Cross(const ILCross& X, double wA, double wB) {
-    auto br = [](const vector<double>& g, double w, size_t& i, double& f) {
-        double x = log(max(w, 1e-6));
-        if (g.size() == 1 || x <= log(g.front())) { i = 0; f = 0; return; }
-        if (x >= log(g.back())) { i = g.size() - 2; f = 1; return; }
-        i = 0; while (i + 2 < g.size() && x > log(g[i + 1])) ++i;
-        f = (x - log(g[i])) / (log(g[i + 1]) - log(g[i]));
+static double crossingC0(const CrossingTable& table, double widthA, double widthB) {
+    auto bracketLog = [](const vector<double>& grid, double width, size_t& idxOut, double& fractionOut) {
+        double logWidth = log(max(width, 1e-6));
+        if (grid.size() == 1 || logWidth <= log(grid.front())) { idxOut = 0; fractionOut = 0; return; }
+        if (logWidth >= log(grid.back())) { idxOut = grid.size() - 2; fractionOut = 1; return; }
+        idxOut = 0; while (idxOut + 2 < grid.size() && logWidth > log(grid[idxOut + 1])) ++idxOut;
+        fractionOut = (logWidth - log(grid[idxOut])) / (log(grid[idxOut + 1]) - log(grid[idxOut]));
     };
-    size_t i, j; double fa, fb;
-    br(X.wA, wA, i, fa); br(X.wB, wB, j, fb);
-    size_t i1 = min(i + 1, X.wA.size() - 1), j1 = min(j + 1, X.wB.size() - 1);
-    double l00 = log(X.c0[i][j]), l01 = log(X.c0[i][j1]), l10 = log(X.c0[i1][j]), l11 = log(X.c0[i1][j1]);
-    return exp((1 - fa) * ((1 - fb) * l00 + fb * l01) + fa * ((1 - fb) * l10 + fb * l11));
+    size_t idxA, idxB; double fracA, fracB;
+    bracketLog(table.widthsA, widthA, idxA, fracA); bracketLog(table.widthsB, widthB, idxB, fracB);
+    size_t nextA = min(idxA + 1, table.widthsA.size() - 1), nextB = min(idxB + 1, table.widthsB.size() - 1);
+    double l00 = log(table.c0ByWidths[idxA][idxB]), l01 = log(table.c0ByWidths[idxA][nextB]), l10 = log(table.c0ByWidths[nextA][idxB]), l11 = log(table.c0ByWidths[nextA][nextB]);
+    return exp((1 - fracA) * ((1 - fracB) * l00 + fracB * l01) + fracA * ((1 - fracB) * l10 + fracB * l11));
 }
 
 // Position coordinate for a parallel run: overlapping (e < 0) -> -(overlap fraction) in [-1, 0); side by side -> e.
-static double ilPos(double e, double wA, double wB) {
-    if (e >= 0) return e;
-    double full = (wA + wB) / 2;
-    return max(-1.0, e / full);
+static double parallelPosition(double edgeGap, double widthA, double widthB) {
+    if (edgeGap >= 0) return edgeGap;
+    double fullOverlap = (widthA + widthB) / 2;
+    return max(-1.0, edgeGap / fullOverlap);
 }
 
 // C0 per um at position coordinate x for the table width pair (wa, wb)
-static double ilC0ParAt(const vector<pair<double, double>>& pts, double wa, double wb, double x) {
-    vector<pair<double, double>> q;
-    for (auto& p : pts) q.push_back({ilPos(p.first, wa, wb), log(p.second)});
-    sort(q.begin(), q.end());
-    return exp(ilInterp(q, x));
+static double parallelC0AtTableWidths(const vector<pair<double, double>>& points, double widthA, double widthB, double position) {
+    vector<pair<double, double>> byPosition;
+    for (auto& point : points) byPosition.push_back({parallelPosition(point.first, widthA, widthB), log(point.second)});
+    sort(byPosition.begin(), byPosition.end());
+    return exp(piecewiseInterp(byPosition, position));
 }
 
-static double ilC0Par(const ILPar& P, double wA, double wB, double x) {
-    set<double> sa, sb;
-    for (auto& kv : P.c0) { sa.insert(kv.first.first); sb.insert(kv.first.second); }
-    vector<double> ga(sa.begin(), sa.end()), gb(sb.begin(), sb.end());
-    auto br = [](const vector<double>& g, double w, size_t& i, double& f) {
-        double xx = log(max(w, 1e-6));
-        if (g.size() == 1 || xx <= log(g.front())) { i = 0; f = 0; return; }
-        if (xx >= log(g.back())) { i = g.size() - 2; f = 1; return; }
-        i = 0; while (i + 2 < g.size() && xx > log(g[i + 1])) ++i;
-        f = (xx - log(g[i])) / (log(g[i + 1]) - log(g[i]));
+static double parallelC0(const ParallelTable& table, double widthA, double widthB, double position) {
+    set<double> widthsASet, widthsBSet;
+    for (auto& entry : table.c0ByWidths) { widthsASet.insert(entry.first.first); widthsBSet.insert(entry.first.second); }
+    vector<double> widthsA(widthsASet.begin(), widthsASet.end()), widthsB(widthsBSet.begin(), widthsBSet.end());
+    auto bracketLog = [](const vector<double>& grid, double width, size_t& idxOut, double& fractionOut) {
+        double logWidth = log(max(width, 1e-6));
+        if (grid.size() == 1 || logWidth <= log(grid.front())) { idxOut = 0; fractionOut = 0; return; }
+        if (logWidth >= log(grid.back())) { idxOut = grid.size() - 2; fractionOut = 1; return; }
+        idxOut = 0; while (idxOut + 2 < grid.size() && logWidth > log(grid[idxOut + 1])) ++idxOut;
+        fractionOut = (logWidth - log(grid[idxOut])) / (log(grid[idxOut + 1]) - log(grid[idxOut]));
     };
-    size_t i, j; double fa, fb;
-    br(ga, wA, i, fa); br(gb, wB, j, fb);
-    size_t i1 = min(i + 1, ga.size() - 1), j1 = min(j + 1, gb.size() - 1);
-    auto L = [&](size_t a, size_t b) { return log(ilC0ParAt(P.c0.at({ga[a], gb[b]}), ga[a], gb[b], x)); };
-    return exp((1 - fa) * ((1 - fb) * L(i, j) + fb * L(i, j1)) + fa * ((1 - fb) * L(i1, j) + fb * L(i1, j1)));
+    size_t idxA, idxB; double fracA, fracB;
+    bracketLog(widthsA, widthA, idxA, fracA); bracketLog(widthsB, widthB, idxB, fracB);
+    size_t nextA = min(idxA + 1, widthsA.size() - 1), nextB = min(idxB + 1, widthsB.size() - 1);
+    auto logC0At = [&](size_t ia, size_t ib) { return log(parallelC0AtTableWidths(table.c0ByWidths.at({widthsA[ia], widthsB[ib]}), widthsA[ia], widthsB[ib], position)); };
+    return exp((1 - fracA) * ((1 - fracB) * logC0At(idxA, idxB) + fracB * logC0At(idxA, nextB)) + fracA * ((1 - fracB) * logC0At(nextA, idxB) + fracB * logC0At(nextA, nextB)));
 }
 
 // side states of a parallel piece: gaps (um, IL_OPEN = open) on A's + / - side and B's + / - side,
 // with "+" = the side facing towards B's centre (s = +1) for A, and the same direction for B.
-struct ILSides { double aP, aM, bP, bM; };
+struct ParallelSides { double gapAPlus, gapAMinus, gapBPlus, gapBMinus; };
 
 // C per um of a parallel run.  e = lateral edge gap (negative = overlap).
-static double ilParPerUm(const ILPar& P, double e, double wA, double wB, const ILSides& sd) {
-    if (e > P.eMax + 1e-9) return 0;
-    double x = ilPos(e, wA, wB);
+static double parallelCouplingPerUm(const ParallelTable& table, double edgeGap, double widthA, double widthB, const ParallelSides& sides) {
+    if (edgeGap > table.maxEdgeGap + 1e-9) return 0;
+    double position = parallelPosition(edgeGap, widthA, widthB);
     // table positions (min widths) for psi / K
-    vector<double> pe; for (auto& kv : P.toward) pe.push_back(kv.first);
-    auto minPair = P.c0.begin()->first;    // smallest widths = the psi grids' widths
-    double wa0 = minPair.first, wb0 = minPair.second;
-    vector<pair<double, double>> G;        // (position coordinate, log(C0_min * combine))
-    for (double ek : pe) {
-        double xk = ilPos(ek, wa0, wb0);
-        const ILGrid& T = P.toward.at(ek);
-        const ILGrid& A = P.away.count(ek) ? P.away.at(ek) : T;
-        double k = ilInterp(P.K, ek);
-        double fT, fA;
-        if (ek < 0) {   // full overlap grid: sides facing the same way go together
-            fT = T.at(ilGapX(sd.aP), ilGapX(sd.bP));
-            fA = A.at(ilGapX(sd.aM), ilGapX(sd.bM));
+    vector<double> tableGaps; for (auto& entry : table.psiToward) tableGaps.push_back(entry.first);
+    auto minWidths = table.c0ByWidths.begin()->first;    // smallest widths = the psi grids' widths
+    double minWidthA = minWidths.first, minWidthB = minWidths.second;
+    vector<pair<double, double>> logValues;        // (position coordinate, log(C0_min * combine))
+    for (double tableGap : tableGaps) {
+        double tablePosition = parallelPosition(tableGap, minWidthA, minWidthB);
+        const PsiGrid& towardGrid = table.psiToward.at(tableGap);
+        const PsiGrid& awayGrid = table.psiAway.count(tableGap) ? table.psiAway.at(tableGap) : towardGrid;
+        double interaction = piecewiseInterp(table.interactionByGap, tableGap);
+        double psiTowardValue, psiAwayValue;
+        if (tableGap < 0) {   // full overlap grid: sides facing the same way go together
+            psiTowardValue = towardGrid.valueAt(gapCoordinate(sides.gapAPlus), gapCoordinate(sides.gapBPlus));
+            psiAwayValue = awayGrid.valueAt(gapCoordinate(sides.gapAMinus), gapCoordinate(sides.gapBMinus));
         } else {        // side by side: toward = A's side facing B with B's side facing A
-            fT = T.at(ilGapX(sd.aP), ilGapX(sd.bM));
-            fA = A.at(ilGapX(sd.aM), ilGapX(sd.bP));
+            psiTowardValue = towardGrid.valueAt(gapCoordinate(sides.gapAPlus), gapCoordinate(sides.gapBMinus));
+            psiAwayValue = awayGrid.valueAt(gapCoordinate(sides.gapAMinus), gapCoordinate(sides.gapBPlus));
         }
-        double comb = max(1e-6, ilCombine(fT, fA, k));
-        G.push_back({xk, log(ilC0Par(P, wa0, wb0, xk) * comb)});
+        double combined = max(1e-6, combineSideFactors(psiTowardValue, psiAwayValue, interaction));
+        logValues.push_back({tablePosition, log(parallelC0(table, minWidthA, minWidthB, tablePosition) * combined)});
     }
-    sort(G.begin(), G.end());
-    double g = exp(ilInterp(G, x));
-    return g * ilC0Par(P, wA, wB, x) / ilC0Par(P, wa0, wb0, x);
+    sort(logValues.begin(), logValues.end());
+    double value = exp(piecewiseInterp(logValues, position));
+    return value * parallelC0(table, widthA, widthB, position) / parallelC0(table, minWidthA, minWidthB, position);
 }
 
 // ---------------------------------------------------------------- neighbour search
-using ILFinder = function<void(int layer, const Rect& r, const function<void(int)>& cb)>;
 
-struct ILSidePiece { double lo, hi, gap; int depth; };   // gap IL_OPEN = open
+struct SideState { double start, end, gap; int depth; };   // gap IL_OPEN = open
 
 // Nearest gap and depth on one side of wire w (sign +1: towards larger across-coordinate), along [lo, hi].
 // Returns pieces covering [lo, hi] in order, merged where the state does not change.
-static vector<ILSidePiece> ilSideStates(const vector<Segment>& segs, const ILFinder& find, const Segment& w,
-                                        double minSpacing, double lo, double hi, int sign) {
-    bool H = (w.dir == 'H');
-    double edge = H ? (sign > 0 ? w.box.y2 : w.box.y1) : (sign > 0 ? w.box.x2 : w.box.x1);
-    double reach = IL_OPEN_GAP + 4.0;
-    double c1 = sign > 0 ? edge : edge - reach, c2 = sign > 0 ? edge + reach : edge;
-    Rect q = H ? Rect{lo, c1, hi, c2} : Rect{c1, lo, c2, hi};
-    struct Nb { double a1, a2, nearG, far; };
-    vector<Nb> nb;
-    find(w.layer, q, [&](int id) {
-        if (id == w.id) return;
-        const Rect& r = segs[id].box;
-        double r1 = H ? r.y1 : r.x1, r2 = H ? r.y2 : r.x2;           // across
-        double s1 = H ? r.x1 : r.y1, s2 = H ? r.x2 : r.y2;           // along
-        double nearG = sign > 0 ? r1 - edge : edge - r2;
-        double far = sign > 0 ? r2 - edge : edge - r1;
-        if (nearG <= GEOM_EPS) return;                                // touching / overlapping w: not a neighbour
-        double a1 = max(s1, lo), a2 = min(s2, hi);
-        if (a2 - a1 <= GEOM_EPS && hi - lo > GEOM_EPS) return;
-        if (hi - lo <= GEOM_EPS && !(s1 <= lo + GEOM_EPS && s2 >= hi - GEOM_EPS)) return;
-        nb.push_back({a1, a2, nearG, far});
+static vector<SideState> sideStatesAlong(const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& wire,
+                                        double minSpacing, double start, double end, int side) {
+    bool isHorizontal = (wire.direction == 'H');
+    double wireEdge = isHorizontal ? (side > 0 ? wire.box.yMax : wire.box.yMin) : (side > 0 ? wire.box.xMax : wire.box.xMin);
+    double searchReach = IL_OPEN_GAP + 4.0;
+    double bandLow = side > 0 ? wireEdge : wireEdge - searchReach, bandHigh = side > 0 ? wireEdge + searchReach : wireEdge;
+    Rect searchBox = isHorizontal ? Rect{start, bandLow, end, bandHigh} : Rect{bandLow, start, bandHigh, end};
+    struct Neighbour { double alongStart, alongEnd, nearGap, farGap; };
+    vector<Neighbour> neighbours;
+    findNearby(wire.layer, searchBox, [&](int shapeId) {
+        if (shapeId == wire.id) return;
+        const Rect& box = shapes[shapeId].box;
+        double acrossLow = isHorizontal ? box.yMin : box.xMin, acrossHigh = isHorizontal ? box.yMax : box.xMax;           // across
+        double alongLow = isHorizontal ? box.xMin : box.yMin, alongHigh = isHorizontal ? box.xMax : box.yMax;           // along
+        double nearGap = side > 0 ? acrossLow - wireEdge : wireEdge - acrossHigh;
+        double farGap = side > 0 ? acrossHigh - wireEdge : wireEdge - acrossLow;
+        if (nearGap <= GEOM_EPS) return;                                // touching / overlapping w: not a neighbour
+        double alongStart = max(alongLow, start), alongEnd = min(alongHigh, end);
+        if (alongEnd - alongStart <= GEOM_EPS && end - start > GEOM_EPS) return;
+        if (end - start <= GEOM_EPS && !(alongLow <= start + GEOM_EPS && alongHigh >= end - GEOM_EPS)) return;
+        neighbours.push_back({alongStart, alongEnd, nearGap, farGap});
     });
-    vector<double> cuts{lo, hi};
-    for (auto& n : nb) { cuts.push_back(n.a1); cuts.push_back(n.a2); }
-    sort(cuts.begin(), cuts.end());
-    vector<double> pts;
-    for (double x : cuts)
-        if (x >= lo - GEOM_EPS && x <= hi + GEOM_EPS && (pts.empty() || x > pts.back() + GEOM_EPS)) pts.push_back(min(max(x, lo), hi));
-    if (pts.size() < 2) pts = {lo, hi};
-    vector<pair<double, double>> ivs;
-    if (hi - lo <= GEOM_EPS) ivs.push_back({lo, hi});
-    else for (size_t k = 0; k + 1 < pts.size(); ++k) ivs.push_back({pts[k], pts[k + 1]});
-    vector<ILSidePiece> out;
-    for (auto& iv : ivs) {
-        double a = iv.first, b = iv.second, m = 0.5 * (a + b);
-        vector<const Nb*> cov;
-        for (auto& n : nb) if (n.a1 <= m + GEOM_EPS && n.a2 >= m - GEOM_EPS) cov.push_back(&n);
-        sort(cov.begin(), cov.end(), [](const Nb* x, const Nb* y) { return x->nearG < y->nearG; });
-        double gap = IL_OPEN; int depth = 0;
-        if (!cov.empty() && cov[0]->nearG < IL_OPEN_GAP) {
-            gap = cov[0]->nearG; depth = 1;
-            double lastFar = cov[0]->far;
-            for (size_t i = 1; i < cov.size() && depth < IL_MAX_DEPTH; ++i) {
-                if (cov[i]->nearG <= lastFar + GEOM_EPS) { lastFar = max(lastFar, cov[i]->far); continue; }
-                if (cov[i]->nearG - lastFar <= IL_DEPTH_GAP_MULT * minSpacing + GEOM_EPS) { ++depth; lastFar = cov[i]->far; }
+    vector<double> cutPoints{start, end};
+    for (auto& neighbour : neighbours) { cutPoints.push_back(neighbour.alongStart); cutPoints.push_back(neighbour.alongEnd); }
+    sort(cutPoints.begin(), cutPoints.end());
+    vector<double> points;
+    for (double point : cutPoints)
+        if (point >= start - GEOM_EPS && point <= end + GEOM_EPS && (points.empty() || point > points.back() + GEOM_EPS)) points.push_back(min(max(point, start), end));
+    if (points.size() < 2) points = {start, end};
+    vector<pair<double, double>> intervals;
+    if (end - start <= GEOM_EPS) intervals.push_back({start, end});
+    else for (size_t idx = 0; idx + 1 < points.size(); ++idx) intervals.push_back({points[idx], points[idx + 1]});
+    vector<SideState> states;
+    for (auto& interval : intervals) {
+        double intervalStart = interval.first, intervalEnd = interval.second, mid = 0.5 * (intervalStart + intervalEnd);
+        vector<const Neighbour*> covering;
+        for (auto& neighbour : neighbours) if (neighbour.alongStart <= mid + GEOM_EPS && neighbour.alongEnd >= mid - GEOM_EPS) covering.push_back(&neighbour);
+        sort(covering.begin(), covering.end(), [](const Neighbour* left, const Neighbour* right) { return left->nearGap < right->nearGap; });
+        double nearestGap = IL_OPEN; int rowDepth = 0;
+        if (!covering.empty() && covering[0]->nearGap < IL_OPEN_GAP) {
+            nearestGap = covering[0]->nearGap; rowDepth = 1;
+            double lastFarGap = covering[0]->farGap;
+            for (size_t coverIdx = 1; coverIdx < covering.size() && rowDepth < IL_MAX_DEPTH; ++coverIdx) {
+                if (covering[coverIdx]->nearGap <= lastFarGap + GEOM_EPS) { lastFarGap = max(lastFarGap, covering[coverIdx]->farGap); continue; }
+                if (covering[coverIdx]->nearGap - lastFarGap <= IL_DEPTH_GAP_MULT * minSpacing + GEOM_EPS) { ++rowDepth; lastFarGap = covering[coverIdx]->farGap; }
                 else break;
             }
         }
-        if (!out.empty() && out.back().gap == gap && out.back().depth == depth) out.back().hi = b;
-        else out.push_back({a, b, gap, depth});
+        if (!states.empty() && states.back().gap == nearestGap && states.back().depth == rowDepth) states.back().end = intervalEnd;
+        else states.push_back({intervalStart, intervalEnd, nearestGap, rowDepth});
     }
-    return out;
+    return states;
 }
 
-static double ilWidth(const Segment& s) {
-    if (s.width > 0) return s.width;
-    return s.dir == 'H' ? s.box.h() : s.box.w();
+static double wireWidth(const Shape& shape) {
+    if (shape.width > 0) return shape.width;
+    return shape.direction == 'H' ? shape.box.height() : shape.box.width();
 }
 
 // ---------------------------------------------------------------- crossing arm factor
 // value of an arm curve at arm x, with (ref, 1) appended: arms >= ref are the table's own geometry
-static double ilArmAt(const ILArmCurve& C, const vector<double>& v, double ref, double x) {
-    if (x >= ref) return 1.0;
-    vector<pair<double, double>> pts;
-    for (size_t i = 0; i < C.a.size(); ++i) if (C.a[i] < ref - 1e-9) pts.push_back({C.a[i], v[i]});
-    pts.push_back({ref, 1.0});
-    return ilInterp(pts, max(0.0, x));
+static double armCurveAt(const ArmCurve& curve, const vector<double>& values, double refArm, double arm) {
+    if (arm >= refArm) return 1.0;
+    vector<pair<double, double>> points;
+    for (size_t idx = 0; idx < curve.arms.size(); ++idx) if (curve.arms[idx] < refArm - 1e-9) points.push_back({curve.arms[idx], values[idx]});
+    points.push_back({refArm, 1.0});
+    return piecewiseInterp(points, max(0.0, arm));
 }
 
 // one wire's factor from its two arms (x <= y): exact where both arms are equal (SYM) and where one arm is at ref
 // (ONE); between them, linear in the longer arm's loss h = 1 - ONE.  hx, hy: the two arms' losses (for s).
-static double ilWireAlpha(const ILArmCurve& C, double ref, double x, double y, double& hx, double& hy) {
-    if (x > y) swap(x, y);
-    double ox = ilArmAt(C, C.one, ref, x), oy = ilArmAt(C, C.one, ref, y), sx = ilArmAt(C, C.sym, ref, x);
-    hx = 1 - ox; hy = 1 - oy;
-    if (hx <= 1e-12) return 1.0;
-    return sx + (ox - sx) * (hx - hy) / hx;
+static double wireArmFactor(const ArmCurve& curve, double refArm, double shortArm, double longArm, double& lossShort, double& lossLong) {
+    if (shortArm > longArm) swap(shortArm, longArm);
+    double oneShort = armCurveAt(curve, curve.oneArmShort, refArm, shortArm), oneLong = armCurveAt(curve, curve.oneArmShort, refArm, longArm), symShort = armCurveAt(curve, curve.bothArmsShort, refArm, shortArm);
+    lossShort = 1 - oneShort; lossLong = 1 - oneLong;
+    if (lossShort <= 1e-12) return 1.0;
+    return symShort + (oneShort - symShort) * (lossShort - lossLong) / lossShort;
 }
 
 // how far wire w's net runs on past `start` (along w, direction sign), following the net's shapes on w's layer
 // along w's centre line; at most cap
-static double ilArmLen(const vector<Segment>& segs, const ILFinder& find, const Segment& w, double start, int sign,
-                       double cap) {
-    bool H = (w.dir == 'H');
-    double c = H ? 0.5 * (w.box.y1 + w.box.y2) : 0.5 * (w.box.x1 + w.box.x2);
-    double end = start;
-    for (int it = 0; it < 1000 && fabs(end - start) < cap; ++it) {
-        double p = end + sign * 1e-4;
-        double x = H ? p : c, y = H ? c : p;
-        double best = end; bool found = false;
-        find(w.layer, Rect{x - 1e-6, y - 1e-6, x + 1e-6, y + 1e-6}, [&](int id) {
-            const Segment& s = segs[id];
-            if (s.net != w.net) return;
-            const Rect& r = s.box;
-            if (!(r.x1 <= x + 1e-9 && r.x2 >= x - 1e-9 && r.y1 <= y + 1e-9 && r.y2 >= y - 1e-9)) return;
-            double far = H ? (sign > 0 ? r.x2 : r.x1) : (sign > 0 ? r.y2 : r.y1);
-            if (sign * (far - best) > 0) { best = far; found = true; }
+static double armLength(const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& wire, double start, int direction,
+                       double maxLength) {
+    bool isHorizontal = (wire.direction == 'H');
+    double centreLine = isHorizontal ? 0.5 * (wire.box.yMin + wire.box.yMax) : 0.5 * (wire.box.xMin + wire.box.xMax);
+    double reachedEnd = start;
+    for (int step = 0; step < 1000 && fabs(reachedEnd - start) < maxLength; ++step) {
+        double probe = reachedEnd + direction * 1e-4;
+        double probeX = isHorizontal ? probe : centreLine, probeY = isHorizontal ? centreLine : probe;
+        double furthest = reachedEnd; bool found = false;
+        findNearby(wire.layer, Rect{probeX - 1e-6, probeY - 1e-6, probeX + 1e-6, probeY + 1e-6}, [&](int shapeId) {
+            const Shape& shape = shapes[shapeId];
+            if (shape.net != wire.net) return;
+            const Rect& box = shape.box;
+            if (!(box.xMin <= probeX + 1e-9 && box.xMax >= probeX - 1e-9 && box.yMin <= probeY + 1e-9 && box.yMax >= probeY - 1e-9)) return;
+            double farEnd = isHorizontal ? (direction > 0 ? box.xMax : box.xMin) : (direction > 0 ? box.yMax : box.yMin);
+            if (direction * (farEnd - furthest) > 0) { furthest = farEnd; found = true; }
         });
-        if (!found || sign * (best - end) <= 1e-9) break;
-        end = best;
+        if (!found || direction * (furthest - reachedEnd) <= 1e-9) break;
+        reachedEnd = furthest;
     }
-    return min(cap, max(0.0, sign * (end - start)));
+    return min(maxLength, max(0.0, direction * (reachedEnd - start)));
 }
 
 // How much a wire's neighbours END with it ("cut", 1) rather than run on past its end (0), over the stretch from the
 // wire's end E to where the table's wire would end R.  A side counts as covered where a shape lies within the
 // side's reach (1.5x its gap at the crossing, at least gap + min spacing; 3x min spacing if that side is open).
-static double ilArmCut(const vector<Segment>& segs, const ILFinder& find, const Segment& w, double minSp, double E,
-                       double R, double gapP, double gapM) {
-    double lo = min(E, R), hi = max(E, R);
-    if (hi - lo <= GEOM_EPS) return 0.0;
-    double cov = 0;
-    for (int sgn : {+1, -1}) {
-        double g = sgn > 0 ? gapP : gapM;
-        double thr = g >= IL_OPEN / 2 ? 3 * minSp : max(1.5 * g, g + minSp);
-        double len = 0;
-        for (auto& p : ilSideStates(segs, find, w, minSp, lo, hi, sgn))
-            if (p.gap < IL_OPEN / 2 && p.gap <= thr + GEOM_EPS) len += p.hi - p.lo;
-        cov += 0.5 * min(1.0, len / (hi - lo));
+static double armCutFraction(const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& wire, double minSpacing, double wireEnd,
+                       double tableEnd, double gapPlus, double gapMinus) {
+    double spanStart = min(wireEnd, tableEnd), spanEnd = max(wireEnd, tableEnd);
+    if (spanEnd - spanStart <= GEOM_EPS) return 0.0;
+    double coverage = 0;
+    for (int side : {+1, -1}) {
+        double gap = side > 0 ? gapPlus : gapMinus;
+        double reachThreshold = gap >= IL_OPEN / 2 ? 3 * minSpacing : max(1.5 * gap, gap + minSpacing);
+        double coveredLength = 0;
+        for (auto& state : sideStatesAlong(shapes, findNearby, wire, minSpacing, spanStart, spanEnd, side))
+            if (state.gap < IL_OPEN / 2 && state.gap <= reachThreshold + GEOM_EPS) coveredLength += state.end - state.start;
+        coverage += 0.5 * min(1.0, coveredLength / (spanEnd - spanStart));
     }
-    return 1.0 - cov;
+    return 1.0 - coverage;
 }
 
-struct ILArmStats { long n = 0, shortened = 0; double sumAlpha = 0; };
-static ILArmStats gILArm;
+struct ArmStats { long crossings = 0, shortened = 0; double sumFactor = 0; };
+static ArmStats armStats;
 
 // The arm factor of a crossing.  For each wire: its two arms (from the crossing area's edges), how close its
 // neighbours are (u: 0 = both sides open, 1 = minimum-spaced neighbours, from the wire's own side factor F as
 // (F_open - F) / (F_open - 1)), and how much they end with the wire (cut).  The wire's factor blends the three
 // solved settings:  alpha = (1-u)*OPEN + u*((1-cut)*FULL + cut*CUT).  The two wires combine with
 // k = k0 + k1*sA*sB (k0, k1 blended the same way).  The u and cut blends are provisional (not solved directly).
-static double ilArmFactor(const ILCross& X, const vector<Segment>& segs, const ILFinder& find, const Segment& A,
-                          const Segment& B, double wA, double wB, double sA, double sB, double FA, double FB,
-                          const ILSidePiece& ap, const ILSidePiece& am, const ILSidePiece& bp, const ILSidePiece& bm) {
-    const ILArm& R = X.arm;
-    struct W { double alpha, s, u, cut; };
-    auto wire = [&](int side, const Segment& w, const Segment& o, double wSelf, double wOther, double sp, double F,
-                    const ILSidePiece& pP, const ILSidePiece& pM) {
-        double ref = R.half - wOther / 2;
-        bool H = (w.dir == 'H');
-        double e1 = H ? o.box.x1 : o.box.y1, e2 = H ? o.box.x2 : o.box.y2;   // the crossing area along w
-        double armM = ilArmLen(segs, find, w, e1, -1, ref + 0.01), armP = ilArmLen(segs, find, w, e2, +1, ref + 0.01);
+static double crossingArmFactor(const CrossingTable& table, const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& wireA,
+                          const Shape& wireB, double widthA, double widthB, double spacingA, double spacingB, double sideFactorA, double sideFactorB,
+                          const SideState& stateAPlus, const SideState& stateAMinus, const SideState& stateBPlus, const SideState& stateBMinus) {
+    const ArmFactorTable& arms = table.armTable;
+    struct WireArm { double factor, lossRatio, closeness, cutShare; };
+    auto wireArm = [&](int side, const Shape& wire, const Shape& other, double ownWidth, double otherWidth, double minSpacing, double sideFactor,
+                    const SideState& statePlus, const SideState& stateMinus) {
+        double refArm = arms.tableHalfLength - otherWidth / 2;
+        bool isHorizontal = (wire.direction == 'H');
+        double crossStart = isHorizontal ? other.box.xMin : other.box.yMin, crossEnd = isHorizontal ? other.box.xMax : other.box.yMax;   // the crossing area along w
+        double armMinus = armLength(shapes, findNearby, wire, crossStart, -1, refArm + 0.01), armPlus = armLength(shapes, findNearby, wire, crossEnd, +1, refArm + 0.01);
         // u from the side factor
-        double po = ilPhi(X.side[side], IL_OPEN, 3, wSelf);
-        double Fo = ilCombine(po, po, X.k);
-        double u = Fo > 1 + 1e-9 ? (Fo - F) / (Fo - 1) : 1.0;
-        u = min(1.0, max(0.0, u));
+        double phiOpen = phiOfSide(table.sidePhi[side], IL_OPEN, 3, ownWidth);
+        double sideFactorOpen = combineSideFactors(phiOpen, phiOpen, table.sideInteraction);
+        double closeness = sideFactorOpen > 1 + 1e-9 ? (sideFactorOpen - sideFactor) / (sideFactorOpen - 1) : 1.0;
+        closeness = min(1.0, max(0.0, closeness));
         // cut, weighted by each arm's loss in the FULL setting
-        double hM = 1 - ilArmAt(R.c[side][1], R.c[side][1].one, ref, armM);
-        double hP = 1 - ilArmAt(R.c[side][1], R.c[side][1].one, ref, armP);
-        double cut = 0;
-        if (hM + hP > 1e-12) {
-            double cM = hM > 1e-12 ? ilArmCut(segs, find, w, sp, e1 - armM, e1 - ref, pP.gap, pM.gap) : 0;
-            double cP = hP > 1e-12 ? ilArmCut(segs, find, w, sp, e2 + armP, e2 + ref, pP.gap, pM.gap) : 0;
-            cut = (hM * cM + hP * cP) / (hM + hP);
+        double lossMinus = 1 - armCurveAt(arms.curves[side][1], arms.curves[side][1].oneArmShort, refArm, armMinus);
+        double lossPlus = 1 - armCurveAt(arms.curves[side][1], arms.curves[side][1].oneArmShort, refArm, armPlus);
+        double cutShare = 0;
+        if (lossMinus + lossPlus > 1e-12) {
+            double cutMinus = lossMinus > 1e-12 ? armCutFraction(shapes, findNearby, wire, minSpacing, crossStart - armMinus, crossStart - refArm, statePlus.gap, stateMinus.gap) : 0;
+            double cutPlus = lossPlus > 1e-12 ? armCutFraction(shapes, findNearby, wire, minSpacing, crossEnd + armPlus, crossEnd + refArm, statePlus.gap, stateMinus.gap) : 0;
+            cutShare = (lossMinus * cutMinus + lossPlus * cutPlus) / (lossMinus + lossPlus);
         }
-        double a[3], h1[3], h2[3];
-        for (int e = 0; e < 3; ++e) a[e] = ilWireAlpha(R.c[side][e], ref, armM, armP, h1[e], h2[e]);
-        double wo = 1 - u, wf = u * (1 - cut), wc = u * cut;
-        double alpha = wo * a[0] + wf * a[1] + wc * a[2];
-        double l1 = wo * h1[0] + wf * h1[1] + wc * h1[2], l2 = wo * h2[0] + wf * h2[1] + wc * h2[2];
-        double s = max(l1, l2) > 1e-12 ? min(l1, l2) / max(l1, l2) : 0.0;
-        return W{alpha, s, u, cut};
+        double envFactor[3], lossShortByEnv[3], lossLongByEnv[3];
+        for (int env = 0; env < 3; ++env) envFactor[env] = wireArmFactor(arms.curves[side][env], refArm, armMinus, armPlus, lossShortByEnv[env], lossLongByEnv[env]);
+        double weightOpen = 1 - closeness, weightFull = closeness * (1 - cutShare), weightCut = closeness * cutShare;
+        double factor = weightOpen * envFactor[0] + weightFull * envFactor[1] + weightCut * envFactor[2];
+        double lossShort = weightOpen * lossShortByEnv[0] + weightFull * lossShortByEnv[1] + weightCut * lossShortByEnv[2], lossLong = weightOpen * lossLongByEnv[0] + weightFull * lossLongByEnv[1] + weightCut * lossLongByEnv[2];
+        double lossRatio = max(lossShort, lossLong) > 1e-12 ? min(lossShort, lossLong) / max(lossShort, lossLong) : 0.0;
+        return WireArm{factor, lossRatio, closeness, cutShare};
     };
-    W a = wire(0, A, B, wA, wB, sA, FA, ap, am);
-    W b = wire(1, B, A, wB, wA, sB, FB, bp, bm);
-    double wo = 0.5 * ((1 - a.u) + (1 - b.u)), wc = 0.5 * (a.u * a.cut + b.u * b.cut), wf = 1 - wo - wc;
-    double k0 = wo * R.k0[0] + wf * R.k0[1] + wc * R.k0[2];
-    double k1 = wo * R.k1[0] + wf * R.k1[1] + wc * R.k1[2];
-    double alpha = ilCombine(a.alpha, b.alpha, k0 + k1 * a.s * b.s);
-    alpha = min(1.0, max(0.0, alpha));
-    ++gILArm.n; gILArm.sumAlpha += alpha; if (alpha < 0.999) ++gILArm.shortened;
-    return alpha;
+    WireArm armA = wireArm(0, wireA, wireB, widthA, widthB, spacingA, sideFactorA, stateAPlus, stateAMinus);
+    WireArm armB = wireArm(1, wireB, wireA, widthB, widthA, spacingB, sideFactorB, stateBPlus, stateBMinus);
+    double weightOpen = 0.5 * ((1 - armA.closeness) + (1 - armB.closeness)), weightCut = 0.5 * (armA.closeness * armA.cutShare + armB.closeness * armB.cutShare), weightFull = 1 - weightOpen - weightCut;
+    double combineK0 = weightOpen * arms.combineK0[0] + weightFull * arms.combineK0[1] + weightCut * arms.combineK0[2];
+    double combineK1 = weightOpen * arms.combineK1[0] + weightFull * arms.combineK1[1] + weightCut * arms.combineK1[2];
+    double factor = combineSideFactors(armA.factor, armB.factor, combineK0 + combineK1 * armA.lossRatio * armB.lossRatio);
+    factor = min(1.0, max(0.0, factor));
+    ++armStats.crossings; armStats.sumFactor += factor; if (factor < 0.999) ++armStats.shortened;
+    return factor;
 }
 
-struct ILStats { long cross = 0, par = 0, fallback = 0; };
-static ILStats gIL;
+struct InterlayerStats { long crossings = 0, parallelRuns = 0, oldFormula = 0; };
+static InterlayerStats interlayerStats;
 
 // Inter-layer coupling of two shapes on adjacent layers (fF), or < 0 if the table does not apply (caller falls back
 // to the old formula).  g (optional) gets the region the RC network attaches the capacitor to.
-template <class GeomT>
-double interCoupling(const ILTables& T, const vector<Layer>& layers, const vector<Segment>& segs, const ILFinder& find,
-                     const Segment& s1, const Segment& s2, GeomT* g) {
-    const Segment& A = s1.layer < s2.layer ? s1 : s2;   // lower
-    const Segment& B = s1.layer < s2.layer ? s2 : s1;   // upper
-    if (A.isVia || B.isVia || A.dir == 'N' || B.dir == 'N') return -1;
-    pair<int, int> key{A.layer, B.layer};
-    double wA = ilWidth(A), wB = ilWidth(B);
-    double sA = layers[A.layer].minSpacing, sB = layers[B.layer].minSpacing;
-    double ox = min(A.box.x2, B.box.x2) - max(A.box.x1, B.box.x1);
-    double oy = min(A.box.y2, B.box.y2) - max(A.box.y1, B.box.y1);
-    if (A.dir != B.dir) {                                   // crossing
-        auto it = T.cross.find(key);
-        if (it == T.cross.end()) return -1;
-        if (ox <= GEOM_EPS || oy <= GEOM_EPS) return 0;
-        const ILCross& X = it->second;
+inline double interlayerCoupling(const InterlayerTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes, const ShapeFinder& findNearby,
+                     const Shape& shape1, const Shape& shape2, PairGeometry* geomOut) {
+    const Shape& lower = shape1.layer < shape2.layer ? shape1 : shape2;   // lower
+    const Shape& upper = shape1.layer < shape2.layer ? shape2 : shape1;   // upper
+    if (lower.isVia || upper.isVia || lower.direction == 'N' || upper.direction == 'N') return -1;
+    pair<int, int> layerPair{lower.layer, upper.layer};
+    double widthA = wireWidth(lower), widthB = wireWidth(upper);
+    double spacingA = layers[lower.layer].minSpacing, spacingB = layers[upper.layer].minSpacing;
+    double overlapX = min(lower.box.xMax, upper.box.xMax) - max(lower.box.xMin, upper.box.xMin);
+    double overlapY = min(lower.box.yMax, upper.box.yMax) - max(lower.box.yMin, upper.box.yMin);
+    if (lower.direction != upper.direction) {                                   // crossing
+        auto found = tables.crossing.find(layerPair);
+        if (found == tables.crossing.end()) return -1;
+        if (overlapX <= GEOM_EPS || overlapY <= GEOM_EPS) return 0;
+        const CrossingTable& crossTable = found->second;
         // A's sides at B's centreline, B's sides at A's centreline
-        double atA = A.dir == 'H' ? 0.5 * (B.box.x1 + B.box.x2) : 0.5 * (B.box.y1 + B.box.y2);
-        double atB = B.dir == 'H' ? 0.5 * (A.box.x1 + A.box.x2) : 0.5 * (A.box.y1 + A.box.y2);
-        auto st = [&](const Segment& w, double sp, double at, int sign) {
-            auto v = ilSideStates(segs, find, w, sp, at, at, sign);
-            return v.empty() ? ILSidePiece{at, at, IL_OPEN, 0} : v[0];
+        double posOnA = lower.direction == 'H' ? 0.5 * (upper.box.xMin + upper.box.xMax) : 0.5 * (upper.box.yMin + upper.box.yMax);
+        double posOnB = upper.direction == 'H' ? 0.5 * (lower.box.xMin + lower.box.xMax) : 0.5 * (lower.box.yMin + lower.box.yMax);
+        auto sideStateAt = [&](const Shape& wire, double minSpacing, double pos, int direction) {
+            auto states = sideStatesAlong(shapes, findNearby, wire, minSpacing, pos, pos, direction);
+            return states.empty() ? SideState{pos, pos, IL_OPEN, 0} : states[0];
         };
-        ILSidePiece ap = st(A, sA, atA, +1), am = st(A, sA, atA, -1), bp = st(B, sB, atB, +1), bm = st(B, sB, atB, -1);
-        auto phi = [&](int side, const ILSidePiece& p, double w) {
-            return ilPhi(X.side[side], p.gap, p.gap >= IL_OPEN / 2 ? 3 : p.depth, w);
+        SideState stateAPlus = sideStateAt(lower, spacingA, posOnA, +1), stateAMinus = sideStateAt(lower, spacingA, posOnA, -1), stateBPlus = sideStateAt(upper, spacingB, posOnB, +1), stateBMinus = sideStateAt(upper, spacingB, posOnB, -1);
+        auto phiFor = [&](int side, const SideState& state, double width) {
+            return phiOfSide(crossTable.sidePhi[side], state.gap, state.gap >= IL_OPEN / 2 ? 3 : state.depth, width);
         };
-        double FA = ilCombine(phi(0, ap, wA), phi(0, am, wA), X.k);
-        double FB = ilCombine(phi(1, bp, wB), phi(1, bm, wB), X.k);
-        double c = ilC0Cross(X, wA, wB) * FA * FB;
-        if (T.armOn && X.arm.ok) c *= ilArmFactor(X, segs, find, A, B, wA, wB, sA, sB, FA, FB, ap, am, bp, bm);
-        if (g) {
-            g->x1 = max(A.box.x1, B.box.x1); g->x2 = min(A.box.x2, B.box.x2);
-            g->y1 = max(A.box.y1, B.box.y1); g->y2 = min(A.box.y2, B.box.y2);
-            g->z1 = layers[A.layer].zBottom + layers[A.layer].thickness; g->z2 = layers[B.layer].zBottom;
-            g->gap = g->z2 - g->z1; g->extent = ox * oy; g->axis = 'z'; g->ilKind = 'X';
+        double sideFactorA = combineSideFactors(phiFor(0, stateAPlus, widthA), phiFor(0, stateAMinus, widthA), crossTable.sideInteraction);
+        double sideFactorB = combineSideFactors(phiFor(1, stateBPlus, widthB), phiFor(1, stateBMinus, widthB), crossTable.sideInteraction);
+        double coupling = crossingC0(crossTable, widthA, widthB) * sideFactorA * sideFactorB;
+        if (tables.armOn && crossTable.armTable.loaded) coupling *= crossingArmFactor(crossTable, shapes, findNearby, lower, upper, widthA, widthB, spacingA, spacingB, sideFactorA, sideFactorB, stateAPlus, stateAMinus, stateBPlus, stateBMinus);
+        if (geomOut) {
+            geomOut->slabXMin = max(lower.box.xMin, upper.box.xMin); geomOut->slabXMax = min(lower.box.xMax, upper.box.xMax);
+            geomOut->slabYMin = max(lower.box.yMin, upper.box.yMin); geomOut->slabYMax = min(lower.box.yMax, upper.box.yMax);
+            geomOut->slabZMin = layers[lower.layer].zBottom + layers[lower.layer].thickness; geomOut->slabZMax = layers[upper.layer].zBottom;
+            geomOut->gap = geomOut->slabZMax - geomOut->slabZMin; geomOut->runLengthOrArea = overlapX * overlapY; geomOut->facingAxis = 'z'; geomOut->interlayerKind = 'X';
         }
-        ++gIL.cross;
-        return c;
+        ++interlayerStats.crossings;
+        return coupling;
     }
     // parallel run
-    auto it = T.par.find(key);
-    if (it == T.par.end()) return -1;
-    const ILPar& P = it->second;
-    bool H = (A.dir == 'H');
-    double lo = H ? max(A.box.x1, B.box.x1) : max(A.box.y1, B.box.y1);
-    double hi = H ? min(A.box.x2, B.box.x2) : min(A.box.y2, B.box.y2);
-    if (hi - lo <= GEOM_EPS) return 0;
-    double cA = H ? 0.5 * (A.box.y1 + A.box.y2) : 0.5 * (A.box.x1 + A.box.x2);
-    double cB = H ? 0.5 * (B.box.y1 + B.box.y2) : 0.5 * (B.box.x1 + B.box.x2);
-    double e = fabs(cB - cA) - (wA + wB) / 2;
-    if (e > P.eMax + GEOM_EPS) return 0;
-    int s = cB >= cA ? +1 : -1;                              // the direction from A towards B
-    auto aP = ilSideStates(segs, find, A, sA, lo, hi, s), aM = ilSideStates(segs, find, A, sA, lo, hi, -s);
-    auto bP = ilSideStates(segs, find, B, sB, lo, hi, s), bM = ilSideStates(segs, find, B, sB, lo, hi, -s);
-    vector<double> cuts{lo, hi};
-    for (auto* v : {&aP, &aM, &bP, &bM}) for (auto& p : *v) { cuts.push_back(p.lo); cuts.push_back(p.hi); }
-    sort(cuts.begin(), cuts.end());
-    auto stateAt = [](const vector<ILSidePiece>& v, double m) {
-        for (auto& p : v) if (m >= p.lo - GEOM_EPS && m <= p.hi + GEOM_EPS) return p.gap;
+    auto found = tables.parallel.find(layerPair);
+    if (found == tables.parallel.end()) return -1;
+    const ParallelTable& parTable = found->second;
+    bool isHorizontal = (lower.direction == 'H');
+    double runStart = isHorizontal ? max(lower.box.xMin, upper.box.xMin) : max(lower.box.yMin, upper.box.yMin);
+    double runEnd = isHorizontal ? min(lower.box.xMax, upper.box.xMax) : min(lower.box.yMax, upper.box.yMax);
+    if (runEnd - runStart <= GEOM_EPS) return 0;
+    double centreA = isHorizontal ? 0.5 * (lower.box.yMin + lower.box.yMax) : 0.5 * (lower.box.xMin + lower.box.xMax);
+    double centreB = isHorizontal ? 0.5 * (upper.box.yMin + upper.box.yMax) : 0.5 * (upper.box.xMin + upper.box.xMax);
+    double edgeGap = fabs(centreB - centreA) - (widthA + widthB) / 2;
+    if (edgeGap > parTable.maxEdgeGap + GEOM_EPS) return 0;
+    int towardB = centreB >= centreA ? +1 : -1;                              // the direction from A towards B
+    auto statesAPlus = sideStatesAlong(shapes, findNearby, lower, spacingA, runStart, runEnd, towardB), statesAMinus = sideStatesAlong(shapes, findNearby, lower, spacingA, runStart, runEnd, -towardB);
+    auto statesBPlus = sideStatesAlong(shapes, findNearby, upper, spacingB, runStart, runEnd, towardB), statesBMinus = sideStatesAlong(shapes, findNearby, upper, spacingB, runStart, runEnd, -towardB);
+    vector<double> cutPoints{runStart, runEnd};
+    for (auto* stateList : {&statesAPlus, &statesAMinus, &statesBPlus, &statesBMinus}) for (auto& state : *stateList) { cutPoints.push_back(state.start); cutPoints.push_back(state.end); }
+    sort(cutPoints.begin(), cutPoints.end());
+    auto gapAt = [](const vector<SideState>& stateVec, double mid) {
+        for (auto& state : stateVec) if (mid >= state.start - GEOM_EPS && mid <= state.end + GEOM_EPS) return state.gap;
         return IL_OPEN;
     };
-    double c = 0, prev = lo;
-    for (double x : cuts) {
-        if (x <= prev + GEOM_EPS) continue;
-        double m = 0.5 * (prev + x);
-        ILSides sd{stateAt(aP, m), stateAt(aM, m), stateAt(bP, m), stateAt(bM, m)};
-        c += ilParPerUm(P, e, wA, wB, sd) * (x - prev);
-        prev = x;
+    double coupling = 0, prevCut = runStart;
+    for (double cut : cutPoints) {
+        if (cut <= prevCut + GEOM_EPS) continue;
+        double mid = 0.5 * (prevCut + cut);
+        ParallelSides sides{gapAt(statesAPlus, mid), gapAt(statesAMinus, mid), gapAt(statesBPlus, mid), gapAt(statesBMinus, mid)};
+        coupling += parallelCouplingPerUm(parTable, edgeGap, widthA, widthB, sides) * (cut - prevCut);
+        prevCut = cut;
     }
-    if (g) {
-        double a1 = H ? A.box.y1 : A.box.x1, a2 = H ? A.box.y2 : A.box.x2;
-        double b1 = H ? B.box.y1 : B.box.x1, b2 = H ? B.box.y2 : B.box.x2;
-        double acr1 = min(a1, b1), acr2 = max(a2, b2);
-        if (H) { g->x1 = lo; g->x2 = hi; g->y1 = acr1; g->y2 = acr2; }
-        else   { g->y1 = lo; g->y2 = hi; g->x1 = acr1; g->x2 = acr2; }
-        g->z1 = layers[A.layer].zBottom + layers[A.layer].thickness; g->z2 = layers[B.layer].zBottom;
-        g->gap = g->z2 - g->z1; g->extent = hi - lo; g->axis = 'z'; g->ilKind = 'P';
+    if (geomOut) {
+        double acrossALow = isHorizontal ? lower.box.yMin : lower.box.xMin, acrossAHigh = isHorizontal ? lower.box.yMax : lower.box.xMax;
+        double acrossBLow = isHorizontal ? upper.box.yMin : upper.box.xMin, acrossBHigh = isHorizontal ? upper.box.yMax : upper.box.xMax;
+        double acrossLow = min(acrossALow, acrossBLow), acrossHigh = max(acrossAHigh, acrossBHigh);
+        if (isHorizontal) { geomOut->slabXMin = runStart; geomOut->slabXMax = runEnd; geomOut->slabYMin = acrossLow; geomOut->slabYMax = acrossHigh; }
+        else   { geomOut->slabYMin = runStart; geomOut->slabYMax = runEnd; geomOut->slabXMin = acrossLow; geomOut->slabXMax = acrossHigh; }
+        geomOut->slabZMin = layers[lower.layer].zBottom + layers[lower.layer].thickness; geomOut->slabZMax = layers[upper.layer].zBottom;
+        geomOut->gap = geomOut->slabZMax - geomOut->slabZMin; geomOut->runLengthOrArea = runEnd - runStart; geomOut->facingAxis = 'z'; geomOut->interlayerKind = 'P';
     }
-    ++gIL.par;
-    return c;
+    ++interlayerStats.parallelRuns;
+    return coupling;
 }

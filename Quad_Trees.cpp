@@ -10,125 +10,125 @@
 class QuadTree {
 public:
     struct Node {
-        Rect b;
+        Rect bounds;
         int depth = 0;
-        int child[4] = {-1, -1, -1, -1};  // 0=SW 1=SE 2=NW 3=NE
-        vector<int> ids;
-        bool leaf() const { return child[0] < 0; }
+        int children[4] = {-1, -1, -1, -1};  // 0=SW 1=SE 2=NW 3=NE
+        vector<int> shapeIds;
+        bool isLeaf() const { return children[0] < 0; }
     };
 
-    struct Stats {
-        int nodes = 0, leaves = 0, maxDepth = 0, maxPerLeaf = 0;
-        long entries = 0;       // total ids stored across leaves
-        double avgPerLeaf = 0;  // entries / leaves
-        double dupFactor = 0;   // entries / distinct segments inserted
+    struct TreeStats {
+        int nodeCount = 0, leafCount = 0, maxDepth = 0, maxShapesPerLeaf = 0;
+        long storedEntries = 0;       // total ids stored across leaves
+        double avgShapesPerLeaf = 0;  // entries / leaves
+        double duplicationFactor = 0;   // entries / distinct segments inserted
     };
 
-    QuadTree(const Rect& bounds, const vector<Segment>* segs, int capacity = 8, int maxDepth = 10)
-        : segs(segs), cap(capacity), maxDepth(maxDepth) {
-        Node root;
-        root.b = bounds;
-        nodes.push_back(root);
-        stamp.assign(segs->size(), 0);
+    QuadTree(const Rect& bounds, const vector<Shape>* allShapesIn, int leafCapacityIn = 8, int maxDepthIn = 10)
+        : allShapes(allShapesIn), leafCapacity(leafCapacityIn), maxDepth(maxDepthIn) {
+        Node rootNode;
+        rootNode.bounds = bounds;
+        nodes.push_back(rootNode);
+        visitStamp.assign(allShapesIn->size(), 0);
     }
 
-    void insert(int id) {
-        ++inserted;
-        insertAt(0, id);
+    void insert(int shapeId) {
+        ++insertedCount;
+        insertAt(0, shapeId);
     }
 
     // Calls cb(id) once for every stored segment whose box overlaps r (closed overlap).
     template <class F>
-    void query(const Rect& r, F&& cb) {
-        ++curStamp;
-        queryAt(0, r, cb);
+    void query(const Rect& region, F&& visit) {
+        ++currentStamp;
+        queryAt(0, region, visit);
     }
 
-    Stats stats() const {
-        Stats s;
-        s.nodes = (int)nodes.size();
-        for (const Node& n : nodes) {
-            s.maxDepth = max(s.maxDepth, n.depth);
-            if (n.leaf()) {
-                ++s.leaves;
-                s.entries += (long)n.ids.size();
-                s.maxPerLeaf = max(s.maxPerLeaf, (int)n.ids.size());
+    TreeStats stats() const {
+        TreeStats result;
+        result.nodeCount = (int)nodes.size();
+        for (const Node& node : nodes) {
+            result.maxDepth = max(result.maxDepth, node.depth);
+            if (node.isLeaf()) {
+                ++result.leafCount;
+                result.storedEntries += (long)node.shapeIds.size();
+                result.maxShapesPerLeaf = max(result.maxShapesPerLeaf, (int)node.shapeIds.size());
             }
         }
-        s.avgPerLeaf = s.leaves ? (double)s.entries / s.leaves : 0;
-        s.dupFactor = inserted ? (double)s.entries / inserted : 0;
-        return s;
+        result.avgShapesPerLeaf = result.leafCount ? (double)result.storedEntries / result.leafCount : 0;
+        result.duplicationFactor = insertedCount ? (double)result.storedEntries / insertedCount : 0;
+        return result;
     }
 
     // Writes a JSON array of nodes: [{"llx":..,"lly":..,"wx":..,"wy":..,"depth":..,"leaf":..,"n":..}, ...]
-    void writeNodesJson(FILE* f) const {
-        fprintf(f, "[");
-        for (size_t i = 0; i < nodes.size(); ++i) {
-            const Node& n = nodes[i];
-            fprintf(f, "%s{\"llx\":%.6f,\"lly\":%.6f,\"wx\":%.6f,\"wy\":%.6f,\"depth\":%d,\"leaf\":%s,\"n\":%zu}",
-                    i ? "," : "", n.b.x1, n.b.y1, n.b.w(), n.b.h(), n.depth, n.leaf() ? "true" : "false",
-                    n.ids.size());
+    void writeNodesJson(FILE* out) const {
+        fprintf(out, "[");
+        for (size_t nodeIdx = 0; nodeIdx < nodes.size(); ++nodeIdx) {
+            const Node& node = nodes[nodeIdx];
+            fprintf(out, "%s{\"llx\":%.6f,\"lly\":%.6f,\"wx\":%.6f,\"wy\":%.6f,\"depth\":%d,\"leaf\":%s,\"n\":%zu}",
+                    nodeIdx ? "," : "", node.bounds.xMin, node.bounds.yMin, node.bounds.width(), node.bounds.height(), node.depth, node.isLeaf() ? "true" : "false",
+                    node.shapeIds.size());
         }
-        fprintf(f, "]");
+        fprintf(out, "]");
     }
 
 private:
-    const vector<Segment>* segs;
-    int cap, maxDepth;
+    const vector<Shape>* allShapes;
+    int leafCapacity, maxDepth;
     vector<Node> nodes;
-    vector<unsigned> stamp;
-    unsigned curStamp = 0;
-    long inserted = 0;
+    vector<unsigned> visitStamp;
+    unsigned currentStamp = 0;
+    long insertedCount = 0;
 
     // NOTE: nodes may reallocate during insertion, so never hold a Node& across a recursive call.
-    void insertAt(int n, int id) {
-        const Rect& box = (*segs)[id].box;
-        if (nodes[n].leaf()) {
-            nodes[n].ids.push_back(id);
-            if ((int)nodes[n].ids.size() > cap && nodes[n].depth < maxDepth) split(n);
+    void insertAt(int nodeIdx, int shapeId) {
+        const Rect& shapeBox = (*allShapes)[shapeId].box;
+        if (nodes[nodeIdx].isLeaf()) {
+            nodes[nodeIdx].shapeIds.push_back(shapeId);
+            if ((int)nodes[nodeIdx].shapeIds.size() > leafCapacity && nodes[nodeIdx].depth < maxDepth) split(nodeIdx);
             return;
         }
-        for (int k = 0; k < 4; ++k) {
-            int c = nodes[n].child[k];
-            if (overlapsClosed(nodes[c].b, box)) insertAt(c, id);
+        for (int quadrant = 0; quadrant < 4; ++quadrant) {
+            int childIdx = nodes[nodeIdx].children[quadrant];
+            if (rectsTouch(nodes[childIdx].bounds, shapeBox)) insertAt(childIdx, shapeId);
         }
     }
 
-    void split(int n) {
-        Rect b = nodes[n].b;
-        double mx = (b.x1 + b.x2) / 2, my = (b.y1 + b.y2) / 2;
-        int d = nodes[n].depth + 1;
-        Rect q[4] = {Rect{b.x1, b.y1, mx, my}, Rect{mx, b.y1, b.x2, my},
-                     Rect{b.x1, my, mx, b.y2}, Rect{mx, my, b.x2, b.y2}};
-        vector<int> ids;
-        ids.swap(nodes[n].ids);
-        for (int k = 0; k < 4; ++k) {
-            Node c;
-            c.b = q[k];
-            c.depth = d;
-            nodes[n].child[k] = (int)nodes.size();
-            nodes.push_back(c);
+    void split(int nodeIdx) {
+        Rect bounds = nodes[nodeIdx].bounds;
+        double midX = (bounds.xMin + bounds.xMax) / 2, midY = (bounds.yMin + bounds.yMax) / 2;
+        int childDepth = nodes[nodeIdx].depth + 1;
+        Rect quadrantBoxes[4] = {Rect{bounds.xMin, bounds.yMin, midX, midY}, Rect{midX, bounds.yMin, bounds.xMax, midY},
+                     Rect{bounds.xMin, midY, midX, bounds.yMax}, Rect{midX, midY, bounds.xMax, bounds.yMax}};
+        vector<int> shapeIds;
+        shapeIds.swap(nodes[nodeIdx].shapeIds);
+        for (int quadrant = 0; quadrant < 4; ++quadrant) {
+            Node child;
+            child.bounds = quadrantBoxes[quadrant];
+            child.depth = childDepth;
+            nodes[nodeIdx].children[quadrant] = (int)nodes.size();
+            nodes.push_back(child);
         }
-        for (int id : ids) {
-            for (int k = 0; k < 4; ++k) {
-                int c = nodes[n].child[k];
-                if (overlapsClosed(nodes[c].b, (*segs)[id].box)) insertAt(c, id);
+        for (int shapeId : shapeIds) {
+            for (int quadrant = 0; quadrant < 4; ++quadrant) {
+                int childIdx = nodes[nodeIdx].children[quadrant];
+                if (rectsTouch(nodes[childIdx].bounds, (*allShapes)[shapeId].box)) insertAt(childIdx, shapeId);
             }
         }
     }
 
     template <class F>
-    void queryAt(int n, const Rect& r, F& cb) {
-        const Node& nd = nodes[n];  // safe: no insertion happens during a query
-        if (!overlapsClosed(nd.b, r)) return;
-        if (nd.leaf()) {
-            for (int id : nd.ids) {
-                if (stamp[id] == curStamp) continue;
-                stamp[id] = curStamp;
-                if (overlapsClosed((*segs)[id].box, r)) cb(id);
+    void queryAt(int nodeIdx, const Rect& region, F& visit) {
+        const Node& node = nodes[nodeIdx];  // safe: no insertion happens during a query
+        if (!rectsTouch(node.bounds, region)) return;
+        if (node.isLeaf()) {
+            for (int shapeId : node.shapeIds) {
+                if (visitStamp[shapeId] == currentStamp) continue;
+                visitStamp[shapeId] = currentStamp;
+                if (rectsTouch((*allShapes)[shapeId].box, region)) visit(shapeId);
             }
             return;
         }
-        for (int k = 0; k < 4; ++k) queryAt(nd.child[k], r, cb);
+        for (int quadrant = 0; quadrant < 4; ++quadrant) queryAt(node.children[quadrant], region, visit);
     }
 };

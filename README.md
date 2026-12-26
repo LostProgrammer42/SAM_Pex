@@ -1,14 +1,16 @@
 # SAMPEX
 
-![Version](https://img.shields.io/badge/version-1.0-blue)
+![version](https://img.shields.io/badge/version-1.0-blue)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-00599C)
 ![Python](https://img.shields.io/badge/python-3.11-3776AB)
+![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-10.8%25%20mean%20error-brightgreen)
+![speed](https://img.shields.io/badge/speed-13%20ms%20per%20window-informational)
 
 SAMPEX is a fast parasitic capacitance extractor. It reads a DEF layout and a tech file, and writes the
 capacitance between every pair of nets and from every net to the substrate.
 
 The models come from tables that are built with the free field solver FastCap2. No commercial tool is needed,
-and no training data.
+and no training data. Tables for another process are made with one command (see Calibration).
 
 ## Results
 
@@ -170,12 +172,16 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 | `Visualizers/` | 2-D and 3-D viewers for `.sampex` results |
 | `Runs/` | Run results (not in git) |
 
+The table generator and calibration (`Cap_Table_Generator`) is a separate repository that sits next to this
+folder; see Calibration.
+
 ## Sources
 
 | File | Role |
 |---|---|
-| `Pex_Test.cpp` | Main program: reads the inputs, runs the models, writes the results |
+| `Pex_Test.cpp` | Main program: command line, the extraction steps, the brute-force check, the report and the `.sampex` file |
 | `Helpers.cpp` | DEF and tech file readers, shared helpers |
+| `Pair_Types.cpp` | Types shared by the extractor, line ends, inter-layer table and RC network: a pair's coupling and geometry |
 | `Quad_Trees.cpp` | Spatial index for finding neighbours |
 | `Connectivity.cpp` | Which shapes belong to which net |
 | `Merge.cpp` | Merges touching fragments of a wire |
@@ -186,5 +192,146 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 
 ## Tables
 
-The tables in `Tables/` are for the CapBench Sky130HD metal stack. Custom captable generation for your own
-process will be added later.
+The tables in `Tables/` are for the CapBench Sky130HD metal stack. For another process, make your own with the
+calibration below.
+
+## Calibration: tables for your own process
+
+`Cap_Table_Generator` (a separate repository) turns a description of the process stack into every table pex
+needs and a tech file, by solving small test layouts with FastCap2. This is the same job as OpenRCX's rules
+generation. No commercial solver is needed.
+
+It must sit next to this folder:
+
+```
+PEX_Tool/
+  SAM_PEX/
+  Cap_Table_Generator/
+```
+
+### 1. Install
+
+```
+bash Cap_Table_Generator/Solver_Setup/Install_Fastcap2.sh
+source ~/sampex_env/bin/activate
+```
+
+The script installs a C++ compiler and Python headers (with `sudo apt-get`), makes a Python environment in
+`~/sampex_env`, installs numpy, scipy and FastCap2 2.1, runs a small test solve and builds `SAM_PEX/pex`.
+
+| Option | What it does |
+|---|---|
+| `--venv DIR` | Put the Python environment somewhere else |
+| `--no-venv` | Install into the Python that is active now (conda, an existing venv) |
+| `--no-apt` | Skip the system packages (no sudo, or already installed) |
+| `--patched` | FastCap2 with a small patch that can write the panel charges to a file. The tables do not need it; only some research scripts do. |
+
+### 2. Describe the stack
+
+Copy `Stacks/Stack_Capbench.cfg` to `Stacks/Stack_<Name>.cfg` and edit it. All lengths are in µm; z is measured
+from the same origin for every line.
+
+```
+NAME My Process
+DIELECTRIC FOX   3.9  0.4462        # name  eps_r  z_top; bottom to top, each starts where the one below ends
+DIELECTRIC NILD3 4.5  3.0261
+...
+SUBSTRATE -0.01 0.09                # the grounded substrate plate: z_bottom  z_top
+LAYER met1  3.0261  0.36  0.14  0.14    # name  z_bottom  thickness  min_spacing  min_width (as in the tech file)
+...
+HALO 2.0                            # how far pex looks sideways; the tables reach this far
+RSHEET met1 0.125                   # optional, copied into the tech file
+```
+
+Everything else is optional. Leave it out and it is worked out from each layer's minimum width and spacing:
+
+| Line | Default |
+|---|---|
+| `CAPTABLE_LAYERS` | Every layer whose minimum spacing leaves room for a grid within `HALO` |
+| `SPACINGS <layer> ...` | 1, 1.25, 1.5, 2, 3, 4, 5 × minimum spacing, up to `HALO`/2 |
+| `WIDTHS <layer> ...` | 1, 2, 4, 8 × minimum width |
+| `FAR_SPACINGS ...` | 0.75 × `HALO` and `HALO` |
+| `FAR_ONLY <layer> ...` | Wide-rule top layers: only their minimum spacing and `HALO` |
+| `INTERLAYER_PAIRS` | Every pair of neighbouring captable layers |
+| `END_LAYERS` | The captable layers |
+| `GROUND_LAYERS` | All but the top two layers |
+| `GROUND_BORROW <layer> <from>` | The other layers use the nearest studied layer below |
+| `PEX_EPS_R` | The stack's effective dielectric constant between the lowest and highest metal |
+
+Check what was read:
+
+```
+python3 Solver_Setup/Stack.py Stacks/Stack_<Name>.cfg
+```
+
+### 3. Run
+
+From `Cap_Table_Generator`:
+
+```
+python3 Calibrate.py --stack Stacks/Stack_<Name>.cfg --list                 # solves left, rough time
+python3 Calibrate.py --stack Stacks/Stack_<Name>.cfg --jobs 4               # solve, write, self-check, cost
+```
+
+The run can be stopped at any time (Ctrl-C) and started again with the same command: finished solves are kept.
+
+| Option | What it does |
+|---|---|
+| `--jobs N` | FastCap2 solves at a time. About 3–4 per 16 GB of memory. |
+| `--ground-jobs N` | Solves at a time in the two ground steps only. Their densest cases need several GB each, so use fewer here on a big machine. |
+| `--list` | Only show how many solves are left per step and a rough time |
+| `--solve`, `--write`, `--check`, `--cost` | Only that part. With none of them, all four run in turn. |
+| `--out DIR` | Where the tables and tech file go. Default `SAM_PEX/Tables/<Name>/`. |
+| `--results DIR` | Where the solves are kept. Default `Cap_Table_Generator/Results/<Name>/`. |
+| `--ground-mirror on\|off` | `GROUND_MIRROR` in the tech file: `on` for windows cut out of a chip, `off` (default) for a whole chip |
+| `--pex PATH` | pex binary for the self-check. Default `SAM_PEX/pex`. |
+
+What happens, in order:
+
+1. **Solve.** Nine FastCap2 studies: same-layer pairs, far spacings, crossings and parallel runs, crossing arms,
+   line ends (three studies) and ground (two studies). Logs go to `Results/<Name>/Logs/`.
+2. **Write.** `Captable_<Name>.cfg`, `Interlayer_<Name>.cfg`, `Interlayer_Arm_<Name>.cfg`, `Endtable_<Name>.cfg`,
+   `Ground_V3_<Name>.cfg` and `Tech_<Name>.cfg`.
+3. **Self-check.** Cases that are not table points (widths and spacings between the grid points) are solved in
+   FastCap2 and extracted by pex with the new tech file. The result is in `Results/<Name>/Self_Check.txt`.
+4. **Cost.** Solves and solver CPU hours spent.
+
+Then use the new tech file:
+
+```
+./pex design.def Tables/<Name>/Tech_<Name>.cfg out.sampex
+```
+
+### Cost
+
+With the default grids a stack needs about 7,500 FastCap2 solves, roughly 34 CPU hours: about 8–9 hours with
+`--jobs 4`, or 1–2 hours on a 32-core machine.
+
+For CapBench Sky130HD the tables took 7,404 solves and 33.2 CPU hours.
+
+### Self-check on CapBench
+
+| What | Mean error | Max error |
+|---|---|---|
+| Same-layer coupling per µm, between grid points | 0.5% | 1.7% |
+| Same-layer, 3 µm wires with their ends | 3.7% | 6.9% |
+| Crossings, 3× minimum width | 2.8% | 7.5% |
+
+The 3 µm totals come out low because the line-end table is solved for minimum-width wires, and the ends of
+wider wires that both stop couple more.
+
+### Cases that cannot be solved
+
+A solve that runs out of memory can be skipped. Put its name, as the log shows it, in
+`Stacks/Stack_<Name>_Skip.txt`, one per line, and run again. The tables are then made without it.
+`Stack_Capbench_Skip.txt` lists the 35 dense ground cases the CapBench tables were made without.
+
+### Checking the CapBench tables
+
+The CapBench results are kept in the study folders, so the tables can be rebuilt without solving anything:
+
+```
+python3 Validation/Check_Tables.py                                  # rebuild and compare with SAM_PEX/Tables
+python3 Calibrate.py --stack Stacks/Stack_Capbench.cfg --results studies --ground-mirror on --out /tmp/Cb
+python3 Validation/Check_Tables.py --compare ../SAM_PEX/Tables /tmp/Cb    # two table folders, largest difference
+```

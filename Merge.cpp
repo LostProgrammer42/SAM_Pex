@@ -22,152 +22,152 @@ struct MergeStats {
 };
 
 namespace mergedetail {
-inline long long q(double v) { return llround(v * 1e6); }  // snap to 1e-6 um so comparisons are exact
+inline long long snapToGrid(double value) { return llround(value * 1e6); }  // snap to 1e-6 um so comparisons are exact
 
-struct IRect { long long x1, y1, x2, y2; };
+struct GridRect { long long xMin, yMin, xMax, yMax; };
 
 // Cut the union of `in` into rectangles using slabs along y (horizontal slabs) and then fuse slabs that have
 // the same x-interval. `transpose` swaps x and y first (and back at the end) to get vertical slabs.
-inline vector<IRect> slabDecompose(const vector<IRect>& in, bool transpose) {
-    vector<IRect> r = in;
-    if (transpose) for (auto& a : r) { swap(a.x1, a.y1); swap(a.x2, a.y2); }
-    vector<long long> ys;
-    for (auto& a : r) { ys.push_back(a.y1); ys.push_back(a.y2); }
-    sort(ys.begin(), ys.end());
-    ys.erase(unique(ys.begin(), ys.end()), ys.end());
-    vector<IRect> out;
-    vector<IRect> open;  // rectangles still growing upward
-    for (size_t i = 0; i + 1 < ys.size(); ++i) {
-        long long lo = ys[i], hi = ys[i + 1];
-        vector<pair<long long, long long>> iv;  // covered x-intervals in this slab
-        for (auto& a : r) if (a.y1 <= lo && a.y2 >= hi) iv.push_back({a.x1, a.x2});
-        sort(iv.begin(), iv.end());
-        vector<pair<long long, long long>> m;
-        for (auto& p : iv) {
-            if (!m.empty() && p.first <= m.back().second) m.back().second = max(m.back().second, p.second);
-            else m.push_back(p);
+inline vector<GridRect> decomposeIntoSlabs(const vector<GridRect>& rects, bool transpose) {
+    vector<GridRect> work = rects;
+    if (transpose) for (auto& rect : work) { swap(rect.xMin, rect.yMin); swap(rect.xMax, rect.yMax); }
+    vector<long long> slabEdges;
+    for (auto& rect : work) { slabEdges.push_back(rect.yMin); slabEdges.push_back(rect.yMax); }
+    sort(slabEdges.begin(), slabEdges.end());
+    slabEdges.erase(unique(slabEdges.begin(), slabEdges.end()), slabEdges.end());
+    vector<GridRect> result;
+    vector<GridRect> growing;  // rectangles still growing upward
+    for (size_t slabIdx = 0; slabIdx + 1 < slabEdges.size(); ++slabIdx) {
+        long long slabBottom = slabEdges[slabIdx], slabTop = slabEdges[slabIdx + 1];
+        vector<pair<long long, long long>> covered;  // covered x-intervals in this slab
+        for (auto& rect : work) if (rect.yMin <= slabBottom && rect.yMax >= slabTop) covered.push_back({rect.xMin, rect.xMax});
+        sort(covered.begin(), covered.end());
+        vector<pair<long long, long long>> merged;
+        for (auto& interval : covered) {
+            if (!merged.empty() && interval.first <= merged.back().second) merged.back().second = max(merged.back().second, interval.second);
+            else merged.push_back(interval);
         }
-        vector<IRect> nextOpen;
-        for (auto& p : m) {
+        vector<GridRect> stillGrowing;
+        for (auto& interval : merged) {
             bool fused = false;
-            for (auto it = open.begin(); it != open.end(); ++it)
-                if (it->x1 == p.first && it->x2 == p.second && it->y2 == lo) {
-                    it->y2 = hi;
-                    nextOpen.push_back(*it);
-                    open.erase(it);
+            for (auto candidate = growing.begin(); candidate != growing.end(); ++candidate)
+                if (candidate->xMin == interval.first && candidate->xMax == interval.second && candidate->yMax == slabBottom) {
+                    candidate->yMax = slabTop;
+                    stillGrowing.push_back(*candidate);
+                    growing.erase(candidate);
                     fused = true;
                     break;
                 }
-            if (!fused) nextOpen.push_back({p.first, lo, p.second, hi});
+            if (!fused) stillGrowing.push_back({interval.first, slabBottom, interval.second, slabTop});
         }
-        for (auto& o : open) out.push_back(o);  // not continued: finished
-        open = nextOpen;
+        for (auto& finished : growing) result.push_back(finished);  // not continued: finished
+        growing = stillGrowing;
     }
-    for (auto& o : open) out.push_back(o);
-    if (transpose) for (auto& a : out) { swap(a.x1, a.y1); swap(a.x2, a.y2); }
-    return out;
+    for (auto& finished : growing) result.push_back(finished);
+    if (transpose) for (auto& rect : result) { swap(rect.xMin, rect.yMin); swap(rect.xMax, rect.yMax); }
+    return result;
 }
 
-inline double maxArea(const vector<IRect>& v) {
-    double m = 0;
-    for (auto& a : v) m = max(m, (double)(a.x2 - a.x1) * (double)(a.y2 - a.y1));
-    return m;
+inline double largestArea(const vector<GridRect>& rects) {
+    double largest = 0;
+    for (auto& rect : rects) largest = max(largest, (double)(rect.xMax - rect.xMin) * (double)(rect.yMax - rect.yMin));
+    return largest;
 }
 }  // namespace mergedetail
 
-inline MergeStats mergeFragments(Design& d) {
+inline MergeStats mergeFragments(Design& design) {
     using namespace mergedetail;
-    MergeStats st;
-    int n = (int)d.segs.size();
-    for (auto& s : d.segs) if (!s.isVia && s.dir != 'N') ++st.wiresBefore;
+    MergeStats stats;
+    int shapeCount = (int)design.shapes.size();
+    for (auto& shape : design.shapes) if (!shape.isVia && shape.direction != 'N') ++stats.wiresBefore;
 
     // 1. clusters of touching wires per (net, layer)
-    DSU u(n);
-    map<pair<int, int>, vector<int>> groups;
-    for (auto& s : d.segs) if (!s.isVia && s.dir != 'N') groups[{s.net, s.layer}].push_back(s.id);
-    vector<char> sameDirTouch(n, 0);  // marks a wire that touches another wire of the same direction
-    for (auto& g : groups)
-        for (size_t i = 0; i < g.second.size(); ++i)
-            for (size_t j = i + 1; j < g.second.size(); ++j) {
-                const Segment& a = d.segs[g.second[i]];
-                const Segment& b = d.segs[g.second[j]];
-                if (!touchesWithLength(a.box, b.box)) continue;
-                u.join(a.id, b.id);
-                if (a.dir == b.dir) sameDirTouch[a.id] = sameDirTouch[b.id] = 1;
+    UnionFind unionFind(shapeCount);
+    map<pair<int, int>, vector<int>> wiresByNetLayer;
+    for (auto& shape : design.shapes) if (!shape.isVia && shape.direction != 'N') wiresByNetLayer[{shape.net, shape.layer}].push_back(shape.id);
+    vector<char> touchesSameDirection(shapeCount, 0);  // marks a wire that touches another wire of the same direction
+    for (auto& group : wiresByNetLayer)
+        for (size_t idxA = 0; idxA < group.second.size(); ++idxA)
+            for (size_t idxB = idxA + 1; idxB < group.second.size(); ++idxB) {
+                const Shape& wireA = design.shapes[group.second[idxA]];
+                const Shape& wireB = design.shapes[group.second[idxB]];
+                if (!rectsShareAreaOrEdge(wireA.box, wireB.box)) continue;
+                unionFind.unite(wireA.id, wireB.id);
+                if (wireA.direction == wireB.direction) touchesSameDirection[wireA.id] = touchesSameDirection[wireB.id] = 1;
             }
     map<int, vector<int>> clusters;
-    for (auto& g : groups) for (int id : g.second) clusters[u.find(id)].push_back(id);
+    for (auto& group : wiresByNetLayer) for (int shapeId : group.second) clusters[unionFind.findRoot(shapeId)].push_back(shapeId);
 
     // 2. decide per cluster
-    map<int, vector<IRect>> replacement;  // first member id -> new rectangles
-    set<int> dropped;                     // ids replaced by a merge
-    for (auto& cl : clusters) {
-        const vector<int>& ids = cl.second;
-        if (ids.size() < 2) continue;
-        bool frag = false;
-        for (int id : ids) if (sameDirTouch[id]) frag = true;
-        if (!frag) continue;  // only perpendicular touches: a plain turn, leave it
-        vector<IRect> in;
-        for (int id : ids) {
-            const Rect& b = d.segs[id].box;
-            in.push_back({q(b.x1), q(b.y1), q(b.x2), q(b.y2)});
+    map<int, vector<GridRect>> replacementRects;  // first member id -> new rectangles
+    set<int> replacedIds;                     // ids replaced by a merge
+    for (auto& cluster : clusters) {
+        const vector<int>& memberIds = cluster.second;
+        if (memberIds.size() < 2) continue;
+        bool isFragmented = false;
+        for (int shapeId : memberIds) if (touchesSameDirection[shapeId]) isFragmented = true;
+        if (!isFragmented) continue;  // only perpendicular touches: a plain turn, leave it
+        vector<GridRect> originalRects;
+        for (int shapeId : memberIds) {
+            const Rect& box = design.shapes[shapeId].box;
+            originalRects.push_back({snapToGrid(box.xMin), snapToGrid(box.yMin), snapToGrid(box.xMax), snapToGrid(box.yMax)});
         }
-        auto h = slabDecompose(in, false), v = slabDecompose(in, true);
-        const vector<IRect>& best = (v.size() < h.size() || (v.size() == h.size() && maxArea(v) > maxArea(h))) ? v : h;
+        auto horizontalSlabs = decomposeIntoSlabs(originalRects, false), verticalSlabs = decomposeIntoSlabs(originalRects, true);
+        const vector<GridRect>& chosen = (verticalSlabs.size() < horizontalSlabs.size() || (verticalSlabs.size() == horizontalSlabs.size() && largestArea(verticalSlabs) > largestArea(horizontalSlabs))) ? verticalSlabs : horizontalSlabs;
         {   // already clean? (same rectangles as before) then leave the wires, ids and all, untouched
-            auto key = [](vector<IRect> v) {
-                sort(v.begin(), v.end(), [](const IRect& a, const IRect& b) {
-                    return tie(a.x1, a.y1, a.x2, a.y2) < tie(b.x1, b.y1, b.x2, b.y2);
+            auto sortedCopy = [](vector<GridRect> rects) {
+                sort(rects.begin(), rects.end(), [](const GridRect& left, const GridRect& right) {
+                    return tie(left.xMin, left.yMin, left.xMax, left.yMax) < tie(right.xMin, right.yMin, right.xMax, right.yMax);
                 });
-                return v;
+                return rects;
             };
-            auto a = key(in), b = key(best);
-            bool same = a.size() == b.size();
-            for (size_t k = 0; same && k < a.size(); ++k)
-                same = a[k].x1 == b[k].x1 && a[k].y1 == b[k].y1 && a[k].x2 == b[k].x2 && a[k].y2 == b[k].y2;
-            if (same) continue;
+            auto sortedOriginal = sortedCopy(originalRects), sortedChosen = sortedCopy(chosen);
+            bool unchanged = sortedOriginal.size() == sortedChosen.size();
+            for (size_t idx = 0; unchanged && idx < sortedOriginal.size(); ++idx)
+                unchanged = sortedOriginal[idx].xMin == sortedChosen[idx].xMin && sortedOriginal[idx].yMin == sortedChosen[idx].yMin && sortedOriginal[idx].xMax == sortedChosen[idx].xMax && sortedOriginal[idx].yMax == sortedChosen[idx].yMax;
+            if (unchanged) continue;
         }
-        int first = *min_element(ids.begin(), ids.end());
-        replacement[first] = best;
-        for (int id : ids) dropped.insert(id);
-        ++st.clustersMerged;
+        int firstMemberId = *min_element(memberIds.begin(), memberIds.end());
+        replacementRects[firstMemberId] = chosen;
+        for (int shapeId : memberIds) replacedIds.insert(shapeId);
+        ++stats.clustersMerged;
     }
 
     // 3. rebuild the segment list (ids are renumbered; via pads follow)
-    vector<Segment> out;
-    vector<int> oldToNew(n, -1);
-    for (int i = 0; i < n; ++i) {
-        const Segment& s = d.segs[i];
-        auto rp = replacement.find(i);
-        if (rp != replacement.end()) {
-            for (const IRect& r : rp->second) {
-                Segment w;
-                w.id = (int)out.size();
-                w.net = s.net;
-                w.layer = s.layer;
-                w.isVia = false;
-                w.box = Rect{r.x1 * 1e-6, r.y1 * 1e-6, r.x2 * 1e-6, r.y2 * 1e-6};
-                double bw = w.box.x2 - w.box.x1, bh = w.box.y2 - w.box.y1;
-                if (bw >= bh) {
-                    w.dir = 'H'; w.width = bh;
-                    w.cx1 = w.box.x1; w.cx2 = w.box.x2; w.cy1 = w.cy2 = 0.5 * (w.box.y1 + w.box.y2);
+    vector<Shape> newShapes;
+    vector<int> newIdOfOld(shapeCount, -1);
+    for (int oldId = 0; oldId < shapeCount; ++oldId) {
+        const Shape& shape = design.shapes[oldId];
+        auto replacementIt = replacementRects.find(oldId);
+        if (replacementIt != replacementRects.end()) {
+            for (const GridRect& rect : replacementIt->second) {
+                Shape newShape;
+                newShape.id = (int)newShapes.size();
+                newShape.net = shape.net;
+                newShape.layer = shape.layer;
+                newShape.isVia = false;
+                newShape.box = Rect{rect.xMin * 1e-6, rect.yMin * 1e-6, rect.xMax * 1e-6, rect.yMax * 1e-6};
+                double boxWidth = newShape.box.xMax - newShape.box.xMin, boxHeight = newShape.box.yMax - newShape.box.yMin;
+                if (boxWidth >= boxHeight) {
+                    newShape.direction = 'H'; newShape.width = boxHeight;
+                    newShape.lineStartX = newShape.box.xMin; newShape.lineEndX = newShape.box.xMax; newShape.lineStartY = newShape.lineEndY = 0.5 * (newShape.box.yMin + newShape.box.yMax);
                 } else {
-                    w.dir = 'V'; w.width = bw;
-                    w.cy1 = w.box.y1; w.cy2 = w.box.y2; w.cx1 = w.cx2 = 0.5 * (w.box.x1 + w.box.x2);
+                    newShape.direction = 'V'; newShape.width = boxWidth;
+                    newShape.lineStartY = newShape.box.yMin; newShape.lineEndY = newShape.box.yMax; newShape.lineStartX = newShape.lineEndX = 0.5 * (newShape.box.xMin + newShape.box.xMax);
                 }
-                out.push_back(w);
+                newShapes.push_back(newShape);
             }
-        } else if (dropped.count(i)) {
+        } else if (replacedIds.count(oldId)) {
             // absorbed into the replacement emitted at its cluster's first member
         } else {
-            Segment w = s;
-            w.id = (int)out.size();
-            oldToNew[i] = w.id;
-            out.push_back(w);
+            Shape newShape = shape;
+            newShape.id = (int)newShapes.size();
+            newIdOfOld[oldId] = newShape.id;
+            newShapes.push_back(newShape);
         }
     }
-    for (auto& v : d.vias) for (int& p : v.pads) p = oldToNew[p];
-    d.segs = out;
-    for (auto& s : d.segs) if (!s.isVia && s.dir != 'N') ++st.wiresAfter;
-    return st;
+    for (auto& via : design.vias) for (int& padId : via.padShapeIds) padId = newIdOfOld[padId];
+    design.shapes = newShapes;
+    for (auto& shape : design.shapes) if (!shape.isVia && shape.direction != 'N') ++stats.wiresAfter;
+    return stats;
 }

@@ -17,101 +17,101 @@ struct RCNode {
     double x = 0, y = 0;  // um
     int layer = -1;
     int net = -1;
-    int piece = -1;
+    int pieceId = -1;
 };
 
-struct RCRes {
-    int a = -1, b = -1;                       // node ids
-    double ohm = 0;
-    int seg = -1;                             // wire segment this stretch belongs to, -1 for a via
-    int via = -1;                             // via instance for a via resistor, else -1
-    double x1 = 0, y1 = 0, x2 = 0, y2 = 0;    // where it sits on the layout (wire stretch ends / via pad centres)
-    double len = 0, width = 0;                // um, wires only
+struct Resistor {
+    int nodeA = -1, nodeB = -1;                       // node ids
+    double ohms = 0;
+    int wireShapeId = -1;                             // wire segment this stretch belongs to, -1 for a via
+    int viaIndex = -1;                             // via instance for a via resistor, else -1
+    double startX = 0, startY = 0, endX = 0, endY = 0;    // where it sits on the layout (wire stretch ends / via pad centres)
+    double length = 0, width = 0;                // um, wires only
     int layer = -1;
 };
 
 // A coupling capacitor between two resistor nodes of different nets. One coupling pair is spread over
 // several of these (pi style: half of a run's C at each end), so the caps of one pair add up to its C.
-struct RCCap {
-    int a = -1, b = -1;   // node ids
-    double fF = 0;
-    int pair = -1;        // index into the extractor's pair list
+struct Capacitor {
+    int nodeA = -1, nodeB = -1;   // node ids
+    double capFF = 0;
+    int pairIndex = -1;        // index into the extractor's pair list
     char kind = 's';      // 's' sidewall (same layer), 'o' overlap (adjacent layers)
 };
 
-struct RCNet {
+struct RCNetwork {
     vector<RCNode> nodes;
-    vector<RCRes> res;
-    vector<RCCap> caps;
-    int nZeroR = 0;  // wire stretches on layers with no RSHEET
-    int nSliverCaps = 0;  // facing runs shorter than MIN_RUN, attached to existing nodes
+    vector<Resistor> resistors;
+    vector<Capacitor> capacitors;
+    int zeroResistanceWires = 0;  // wire stretches on layers with no RSHEET
+    int sliverCapCount = 0;  // facing runs shorter than MIN_RUN, attached to existing nodes
 };
 
 namespace rcdetail {
 // closest point on an axis-parallel centreline [(x1,y1)-(x2,y2)] to point (px,py)
-inline void closestOnLine(const Segment& w, double px, double py, double& ox, double& oy) {
-    ox = min(max(px, w.cx1), w.cx2);
-    oy = min(max(py, w.cy1), w.cy2);
+inline void closestPointOnLine(const Shape& wire, double pointX, double pointY, double& outX, double& outY) {
+    outX = min(max(pointX, wire.lineStartX), wire.lineEndX);
+    outY = min(max(pointY, wire.lineStartY), wire.lineEndY);
 }
 // closest point on wire a's centreline to wire b's centreline (both axis-parallel)
-inline void closestBetween(const Segment& a, const Segment& b, double& ox, double& oy) {
-    if (b.dir == 'N') { closestOnLine(a, b.cx1, b.cy1, ox, oy); return; }
+inline void closestPointToWire(const Shape& wire, const Shape& other, double& outX, double& outY) {
+    if (other.direction == 'N') { closestPointOnLine(wire, other.lineStartX, other.lineStartY, outX, outY); return; }
     // the pair of closest points of two axis-parallel segments: clamp each coordinate range against the other
-    auto clampRange = [](double lo1, double hi1, double lo2, double hi2) {
+    auto closestInRange = [](double lowA, double highA, double lowB, double highB) {
         // coordinate on segment 1 closest to segment 2's range
-        double lo = max(lo1, lo2), hi = min(hi1, hi2);
-        if (lo <= hi) return 0.5 * (lo + hi);          // ranges overlap: any point; take the middle of the overlap
-        return hi1 < lo2 ? hi1 : lo1;                 // disjoint: nearest end
+        double overlapLow = max(lowA, lowB), overlapHigh = min(highA, highB);
+        if (overlapLow <= overlapHigh) return 0.5 * (overlapLow + overlapHigh);          // ranges overlap: any point; take the middle of the overlap
+        return highA < lowB ? highA : lowA;                 // disjoint: nearest end
     };
-    ox = clampRange(a.cx1, a.cx2, b.cx1, b.cx2);
-    oy = clampRange(a.cy1, a.cy2, b.cy1, b.cy2);
+    outX = closestInRange(wire.lineStartX, wire.lineEndX, other.lineStartX, other.lineEndX);
+    outY = closestInRange(wire.lineStartY, wire.lineEndY, other.lineStartY, other.lineEndY);
 }
 }  // namespace rcdetail
 
-inline RCNet buildRC(const Design& d, const Tech& t, const Connectivity& c, const vector<PairRec>& pairs) {
-    RCNet rc;
-    const double EPS = 1e-7;
+inline RCNetwork buildRCNetwork(const Design& design, const Tech& tech, const Connectivity& conn, const vector<ShapePair>& pairs) {
+    RCNetwork network;
+    const double SAME_POINT_EPS = 1e-7;
 
     // ---- raw nodes: (segment, coordinate along it) ----
-    struct Raw { int seg; double x, y; };
-    vector<Raw> raw;
-    vector<vector<int>> wireCuts(d.segs.size());  // per wire: raw node ids on it (sorted later)
-    vector<int> padNode(d.segs.size(), -1);       // per via pad: its raw node
-    vector<pair<int, int>> merges;
+    struct RawNode { int shapeId; double x, y; };
+    vector<RawNode> rawNodes;
+    vector<vector<int>> cutsOnWire(design.shapes.size());  // per wire: raw node ids on it (sorted later)
+    vector<int> rawNodeOfPad(design.shapes.size(), -1);       // per via pad: its raw node
+    vector<pair<int, int>> mergedRawPairs;
 
-    auto newRaw = [&](int seg, double x, double y) {
-        raw.push_back({seg, x, y});
-        return (int)raw.size() - 1;
+    auto addRawNode = [&](int shapeId, double x, double y) {
+        rawNodes.push_back({shapeId, x, y});
+        return (int)rawNodes.size() - 1;
     };
-    auto cutAt = [&](int w, double x, double y) {  // reuse an existing cut within EPS, else make one
-        for (int r : wireCuts[w])
-            if (fabs(raw[r].x - x) < EPS && fabs(raw[r].y - y) < EPS) return r;
-        int r = newRaw(w, x, y);
-        wireCuts[w].push_back(r);
-        return r;
+    auto cutWireAt = [&](int wireId, double x, double y) {  // reuse an existing cut within EPS, else make one
+        for (int rawId : cutsOnWire[wireId])
+            if (fabs(rawNodes[rawId].x - x) < SAME_POINT_EPS && fabs(rawNodes[rawId].y - y) < SAME_POINT_EPS) return rawId;
+        int rawId = addRawNode(wireId, x, y);
+        cutsOnWire[wireId].push_back(rawId);
+        return rawId;
     };
 
-    for (const Segment& s : d.segs) {
-        if (s.isVia) { padNode[s.id] = newRaw(s.id, s.cx1, s.cy1); continue; }
-        if (s.dir == 'N') continue;
-        cutAt(s.id, s.cx1, s.cy1);
-        cutAt(s.id, s.cx2, s.cy2);
+    for (const Shape& shape : design.shapes) {
+        if (shape.isVia) { rawNodeOfPad[shape.id] = addRawNode(shape.id, shape.lineStartX, shape.lineStartY); continue; }
+        if (shape.direction == 'N') continue;
+        cutWireAt(shape.id, shape.lineStartX, shape.lineStartY);
+        cutWireAt(shape.id, shape.lineEndX, shape.lineEndY);
     }
 
     // ---- junctions: touching shapes of the same piece ----
-    for (int p = 0; p < c.nPieces; ++p) {
-        const auto& m = c.pieceSegs[p];
-        for (size_t i = 0; i < m.size(); ++i)
-            for (size_t j = i + 1; j < m.size(); ++j) {
-                const Segment& a = d.segs[m[i]];
-                const Segment& b = d.segs[m[j]];
-                if (a.layer != b.layer || !touchesWithLength(a.box, b.box)) continue;
-                if (a.isVia && b.isVia) continue;  // pads of different vias: joined only if a wire links them
-                int na = -1, nb = -1;
+    for (int pieceId = 0; pieceId < conn.pieceCount; ++pieceId) {
+        const auto& pieceShapes = conn.shapesOfPiece[pieceId];
+        for (size_t idxA = 0; idxA < pieceShapes.size(); ++idxA)
+            for (size_t idxB = idxA + 1; idxB < pieceShapes.size(); ++idxB) {
+                const Shape& shapeA = design.shapes[pieceShapes[idxA]];
+                const Shape& shapeB = design.shapes[pieceShapes[idxB]];
+                if (shapeA.layer != shapeB.layer || !rectsShareAreaOrEdge(shapeA.box, shapeB.box)) continue;
+                if (shapeA.isVia && shapeB.isVia) continue;  // pads of different vias: joined only if a wire links them
+                int rawA = -1, rawB = -1;
                 double x, y;
-                if (!a.isVia) { rcdetail::closestBetween(a, b, x, y); na = cutAt(a.id, x, y); } else na = padNode[a.id];
-                if (!b.isVia) { rcdetail::closestBetween(b, a, x, y); nb = cutAt(b.id, x, y); } else nb = padNode[b.id];
-                merges.push_back({na, nb});
+                if (!shapeA.isVia) { rcdetail::closestPointToWire(shapeA, shapeB, x, y); rawA = cutWireAt(shapeA.id, x, y); } else rawA = rawNodeOfPad[shapeA.id];
+                if (!shapeB.isVia) { rcdetail::closestPointToWire(shapeB, shapeA, x, y); rawB = cutWireAt(shapeB.id, x, y); } else rawB = rawNodeOfPad[shapeB.id];
+                mergedRawPairs.push_back({rawA, rawB});
             }
     }
 
@@ -120,107 +120,107 @@ inline RCNet buildRC(const Design& d, const Tech& t, const Connectivity& c, cons
     // (so the cap is pi-shaped over that stretch); a wire whose END faces the other wire (or a via pad) gets a single
     // node at that end. Two ends each: aligned (same direction) pairs lo-lo and hi-hi get half each, crossing wires
     // get a quarter on each of the four combinations. One end: it pairs with both ends of the other, half each.
-    struct PendCap { int ra, rb; double fF; int pair; char kind; };
-    vector<PendCap> pend;
-    auto cutAlong = [&](const Segment& w, double tpos) {
-        double lo = w.dir == 'H' ? w.cx1 : w.cy1, hi = w.dir == 'H' ? w.cx2 : w.cy2;
-        tpos = min(max(tpos, lo), hi);
-        if (t.minRun > 0) {  // MIN_RUN: a cut closer than that to an existing one (a wire end, a junction) reuses it,
-            int near = -1;   // so a run boundary never makes a resistor shorter than MIN_RUN
-            double bd = t.minRun - 1e-9;
-            for (int rr : wireCuts[w.id]) {
-                double dd = fabs((w.dir == 'H' ? raw[rr].x : raw[rr].y) - tpos);
-                if (dd < bd) { bd = dd; near = rr; }
+    struct PendingCap { int rawA, rawB; double capFF; int pairIndex; char kind; };
+    vector<PendingCap> pendingCaps;
+    auto cutWireAlong = [&](const Shape& wire, double position) {
+        double wireStart = wire.direction == 'H' ? wire.lineStartX : wire.lineStartY, wireEnd = wire.direction == 'H' ? wire.lineEndX : wire.lineEndY;
+        position = min(max(position, wireStart), wireEnd);
+        if (tech.minRunLength > 0) {  // MIN_RUN: a cut closer than that to an existing one (a wire end, a junction) reuses it,
+            int nearbyCut = -1;   // so a run boundary never makes a resistor shorter than MIN_RUN
+            double bestDistance = tech.minRunLength - 1e-9;
+            for (int rawId : cutsOnWire[wire.id]) {
+                double distance = fabs((wire.direction == 'H' ? rawNodes[rawId].x : rawNodes[rawId].y) - position);
+                if (distance < bestDistance) { bestDistance = distance; nearbyCut = rawId; }
             }
-            if (near >= 0) return near;
+            if (nearbyCut >= 0) return nearbyCut;
         }
-        return w.dir == 'H' ? cutAt(w.id, tpos, w.cy1) : cutAt(w.id, w.cx1, tpos);
+        return wire.direction == 'H' ? cutWireAt(wire.id, position, wire.lineStartY) : cutWireAt(wire.id, wire.lineStartX, position);
     };
-    auto attach = [&](const Segment& w, const Segment& other, double lo, double hi, bool run, char axis) {
-        vector<int> out;  // raw node ids
-        if (w.isVia || w.dir == 'N') { out.push_back(padNode[w.id]); return out; }
-        bool along = run ? ((w.dir == 'V' && axis == 'x') || (w.dir == 'H' && axis == 'y'))
+    auto attachNodes = [&](const Shape& wire, const Shape& other, double runStart, double runEnd, bool isSidewall, char gapAxis) {
+        vector<int> nodes;  // raw node ids
+        if (wire.isVia || wire.direction == 'N') { nodes.push_back(rawNodeOfPad[wire.id]); return nodes; }
+        bool runsAlongWire = isSidewall ? ((wire.direction == 'V' && gapAxis == 'x') || (wire.direction == 'H' && gapAxis == 'y'))
                          : true;  // overlap pairs: always use the wire's own axis
-        if (along) {
-            out.push_back(cutAlong(w, lo));
-            out.push_back(cutAlong(w, hi));
-        } else if (axis == 'x') {  // H wire, other shape to its left or right: use the end that faces it
-            bool left = w.box.x2 <= other.box.x1 + GEOM_EPS;
-            out.push_back(left ? cutAt(w.id, w.cx2, w.cy2) : cutAt(w.id, w.cx1, w.cy1));
+        if (runsAlongWire) {
+            nodes.push_back(cutWireAlong(wire, runStart));
+            nodes.push_back(cutWireAlong(wire, runEnd));
+        } else if (gapAxis == 'x') {  // H wire, other shape to its left or right: use the end that faces it
+            bool wireIsLeftOfOther = wire.box.xMax <= other.box.xMin + GEOM_EPS;
+            nodes.push_back(wireIsLeftOfOther ? cutWireAt(wire.id, wire.lineEndX, wire.lineEndY) : cutWireAt(wire.id, wire.lineStartX, wire.lineStartY));
         } else {  // V wire, other shape above or below
-            bool below = w.box.y2 <= other.box.y1 + GEOM_EPS;
-            out.push_back(below ? cutAt(w.id, w.cx2, w.cy2) : cutAt(w.id, w.cx1, w.cy1));
+            bool wireIsBelowOther = wire.box.yMax <= other.box.yMin + GEOM_EPS;
+            nodes.push_back(wireIsBelowOther ? cutWireAt(wire.id, wire.lineEndX, wire.lineEndY) : cutWireAt(wire.id, wire.lineStartX, wire.lineStartY));
         }
-        return out;
+        return nodes;
     };
-    auto spread = [&](const vector<int>& A, const vector<int>& B, bool aligned, double fF, int pi, char kind) {
-        if (A.size() == 2 && B.size() == 2) {
-            if (aligned) {
-                pend.push_back({A[0], B[0], fF / 2, pi, kind});
-                pend.push_back({A[1], B[1], fF / 2, pi, kind});
+    auto spreadCap = [&](const vector<int>& nodesA, const vector<int>& nodesB, bool sameDirection, double capFF, int pairIndex, char kind) {
+        if (nodesA.size() == 2 && nodesB.size() == 2) {
+            if (sameDirection) {
+                pendingCaps.push_back({nodesA[0], nodesB[0], capFF / 2, pairIndex, kind});
+                pendingCaps.push_back({nodesA[1], nodesB[1], capFF / 2, pairIndex, kind});
             } else {
-                for (int x : A) for (int y : B) pend.push_back({x, y, fF / 4, pi, kind});
+                for (int attachA : nodesA) for (int attachB : nodesB) pendingCaps.push_back({attachA, attachB, capFF / 4, pairIndex, kind});
             }
-        } else if (A.size() == 1 && B.size() == 1) {
-            pend.push_back({A[0], B[0], fF, pi, kind});
+        } else if (nodesA.size() == 1 && nodesB.size() == 1) {
+            pendingCaps.push_back({nodesA[0], nodesB[0], capFF, pairIndex, kind});
         } else {
-            const vector<int>& one = A.size() == 1 ? A : B;
-            const vector<int>& two = A.size() == 1 ? B : A;
-            for (int y : two) pend.push_back({one[0], y, fF / 2, pi, kind});
+            const vector<int>& singleSide = nodesA.size() == 1 ? nodesA : nodesB;
+            const vector<int>& doubleSide = nodesA.size() == 1 ? nodesB : nodesA;
+            for (int attachB : doubleSide) pendingCaps.push_back({singleSide[0], attachB, capFF / 2, pairIndex, kind});
         }
     };
-    struct Sliver { int pair; double mid; double fF; };  // a facing run shorter than MIN_RUN
+    struct Sliver { int pairIndex; double runMiddle; double capFF; };  // a facing run shorter than MIN_RUN
     vector<Sliver> slivers;
-    for (size_t pi = 0; pi < pairs.size(); ++pi) {
-        const PairRec& pr = pairs[pi];
-        const Segment& a = d.segs[pr.a];
-        const Segment& b = d.segs[pr.b];
-        if (pr.c.side > 0) {
-            for (const RunPiece& pc : pr.g.pieces) {
+    for (size_t pairIndex = 0; pairIndex < pairs.size(); ++pairIndex) {
+        const ShapePair& pairRec = pairs[pairIndex];
+        const Shape& shapeA = design.shapes[pairRec.shapeA];
+        const Shape& shapeB = design.shapes[pairRec.shapeB];
+        if (pairRec.coupling.sidewallFF > 0) {
+            for (const SidewallPiece& piece : pairRec.geom.pieces) {
                 // With MAX_SEG_LEN the piece is cut into equal parts no longer than that, on BOTH wires, and each part
                 // gets its own pi: the capacitance is spread along the run the way the resistance is, not parked at the ends.
-                double len = pc.hi - pc.lo;
-                if (pc.fF <= 0 || len <= 0) continue;
-                if (t.minRun > 0 && len < t.minRun) {  // a sliver: no cuts of its own, attached to existing nodes later
-                    slivers.push_back({(int)pi, 0.5 * (pc.lo + pc.hi), pc.fF});
+                double pieceLength = piece.runEnd - piece.runStart;
+                if (piece.capFF <= 0 || pieceLength <= 0) continue;
+                if (tech.minRunLength > 0 && pieceLength < tech.minRunLength) {  // a sliver: no cuts of its own, attached to existing nodes later
+                    slivers.push_back({(int)pairIndex, 0.5 * (piece.runStart + piece.runEnd), piece.capFF});
                     continue;
                 }
-                int parts = t.maxSegLen > 0 ? max(1, (int)ceil(len / t.maxSegLen - 1e-9)) : 1;
-                for (int q = 0; q < parts; ++q) {
-                    double lo = pc.lo + len * q / parts, hi = pc.lo + len * (q + 1) / parts;
-                    double fF = pc.fF * (hi - lo) / len;
-                    vector<int> A = attach(a, b, lo, hi, true, pr.g.axis);
-                    vector<int> B = attach(b, a, lo, hi, true, pr.g.axis);
-                    spread(A, B, a.dir == b.dir, fF, (int)pi, 's');
+                int partCount = tech.maxResistorLength > 0 ? max(1, (int)ceil(pieceLength / tech.maxResistorLength - 1e-9)) : 1;
+                for (int partIdx = 0; partIdx < partCount; ++partIdx) {
+                    double partStart = piece.runStart + pieceLength * partIdx / partCount, partEnd = piece.runStart + pieceLength * (partIdx + 1) / partCount;
+                    double partCapFF = piece.capFF * (partEnd - partStart) / pieceLength;
+                    vector<int> nodesA = attachNodes(shapeA, shapeB, partStart, partEnd, true, pairRec.geom.facingAxis);
+                    vector<int> nodesB = attachNodes(shapeB, shapeA, partStart, partEnd, true, pairRec.geom.facingAxis);
+                    spreadCap(nodesA, nodesB, shapeA.direction == shapeB.direction, partCapFF, (int)pairIndex, 's');
                 }
             }
         }
-        if (pr.c.overlap > 0) {  // crossing / overlapping wires on adjacent layers: overlap rectangle = slab x/y range
-            auto iv = [&](const Segment& w) {
-                return w.dir == 'V' ? make_pair(pr.g.y1, pr.g.y2) : make_pair(pr.g.x1, pr.g.x2);
+        if (pairRec.coupling.overlapFF > 0) {  // crossing / overlapping wires on adjacent layers: overlap rectangle = slab x/y range
+            auto overlapRange = [&](const Shape& wire) {
+                return wire.direction == 'V' ? make_pair(pairRec.geom.slabYMin, pairRec.geom.slabYMax) : make_pair(pairRec.geom.slabXMin, pairRec.geom.slabXMax);
             };
-            auto ia = iv(a), ib = iv(b);
-            vector<int> A = attach(a, b, ia.first, ia.second, false, 'z');
-            vector<int> B = attach(b, a, ib.first, ib.second, false, 'z');
-            spread(A, B, a.dir == b.dir, pr.c.overlap, (int)pi, 'o');
+            auto rangeA = overlapRange(shapeA), rangeB = overlapRange(shapeB);
+            vector<int> nodesA = attachNodes(shapeA, shapeB, rangeA.first, rangeA.second, false, 'z');
+            vector<int> nodesB = attachNodes(shapeB, shapeA, rangeB.first, rangeB.second, false, 'z');
+            spreadCap(nodesA, nodesB, shapeA.direction == shapeB.direction, pairRec.coupling.overlapFF, (int)pairIndex, 'o');
         }
     }
 
     // ---- MAX_SEG_LEN: extra cuts ----
-    if (t.maxSegLen > 0) {
-        for (const Segment& s : d.segs) {
-            if (s.isVia || s.dir == 'N') continue;
-            vector<double> pos;  // coordinate along the wire of each cut
-            for (int r : wireCuts[s.id]) pos.push_back(s.dir == 'H' ? raw[r].x : raw[r].y);
-            sort(pos.begin(), pos.end());
-            vector<double> extra;
-            for (size_t k = 0; k + 1 < pos.size(); ++k) {
-                double gap = pos[k + 1] - pos[k];
-                int parts = (int)ceil(gap / t.maxSegLen - 1e-9);
-                for (int q = 1; q < parts; ++q) extra.push_back(pos[k] + gap * q / parts);
+    if (tech.maxResistorLength > 0) {
+        for (const Shape& shape : design.shapes) {
+            if (shape.isVia || shape.direction == 'N') continue;
+            vector<double> cutPositions;  // coordinate along the wire of each cut
+            for (int rawId : cutsOnWire[shape.id]) cutPositions.push_back(shape.direction == 'H' ? rawNodes[rawId].x : rawNodes[rawId].y);
+            sort(cutPositions.begin(), cutPositions.end());
+            vector<double> extraCuts;
+            for (size_t idx = 0; idx + 1 < cutPositions.size(); ++idx) {
+                double spanLength = cutPositions[idx + 1] - cutPositions[idx];
+                int partCount = (int)ceil(spanLength / tech.maxResistorLength - 1e-9);
+                for (int partIdx = 1; partIdx < partCount; ++partIdx) extraCuts.push_back(cutPositions[idx] + spanLength * partIdx / partCount);
             }
-            for (double e : extra) {
-                if (s.dir == 'H') cutAt(s.id, e, s.cy1); else cutAt(s.id, s.cx1, e);
+            for (double cutPos : extraCuts) {
+                if (shape.direction == 'H') cutWireAt(shape.id, cutPos, shape.lineStartY); else cutWireAt(shape.id, shape.lineStartX, cutPos);
             }
         }
     }
@@ -228,170 +228,170 @@ inline RCNet buildRC(const Design& d, const Tech& t, const Connectivity& c, cons
     // ---- MIN_RUN: slivers. A run shorter than MIN_RUN would cost two cuts a hair apart (a tiny useless resistor),
     // so it makes none: its capacitance goes as ONE cap between the node already nearest to the middle of the
     // sliver on each wire (a wire whose end faces the other uses that end). The total is unchanged.
-    for (const Sliver& sv : slivers) {
-        const PairRec& pr = pairs[sv.pair];
-        const Segment& a = d.segs[pr.a];
-        const Segment& b = d.segs[pr.b];
-        auto nearest = [&](const Segment& w, const Segment& other) {
-            bool along = (w.dir == 'V' && pr.g.axis == 'x') || (w.dir == 'H' && pr.g.axis == 'y');
-            if (w.isVia || w.dir == 'N' || !along) return attach(w, other, sv.mid, sv.mid, true, pr.g.axis);
-            int best = -1;
-            double bd = 1e30;
-            for (int rr : wireCuts[w.id]) {
-                double dd = fabs((w.dir == 'H' ? raw[rr].x : raw[rr].y) - sv.mid);
-                if (dd < bd) { bd = dd; best = rr; }
+    for (const Sliver& sliver : slivers) {
+        const ShapePair& pairRec = pairs[sliver.pairIndex];
+        const Shape& shapeA = design.shapes[pairRec.shapeA];
+        const Shape& shapeB = design.shapes[pairRec.shapeB];
+        auto nearestNodes = [&](const Shape& wire, const Shape& other) {
+            bool runsAlongWire = (wire.direction == 'V' && pairRec.geom.facingAxis == 'x') || (wire.direction == 'H' && pairRec.geom.facingAxis == 'y');
+            if (wire.isVia || wire.direction == 'N' || !runsAlongWire) return attachNodes(wire, other, sliver.runMiddle, sliver.runMiddle, true, pairRec.geom.facingAxis);
+            int bestRaw = -1;
+            double bestDistance = 1e30;
+            for (int rawId : cutsOnWire[wire.id]) {
+                double distance = fabs((wire.direction == 'H' ? rawNodes[rawId].x : rawNodes[rawId].y) - sliver.runMiddle);
+                if (distance < bestDistance) { bestDistance = distance; bestRaw = rawId; }
             }
-            return vector<int>{best};
+            return vector<int>{bestRaw};
         };
-        vector<int> A = nearest(a, b), B = nearest(b, a);
-        spread(A, B, a.dir == b.dir, sv.fF, sv.pair, 's');
-        ++rc.nSliverCaps;
+        vector<int> nodesA = nearestNodes(shapeA, shapeB), nodesB = nearestNodes(shapeB, shapeA);
+        spreadCap(nodesA, nodesB, shapeA.direction == shapeB.direction, sliver.capFF, sliver.pairIndex, 's');
+        ++network.sliverCapCount;
     }
 
     // ---- via resistors, or a merge if the via has no cut resistance ----
-    struct ViaEdge { int via, na, nb; double ohm; };
+    struct ViaEdge { int viaIndex, rawA, rawB; double ohms; };
     vector<ViaEdge> viaEdges;
-    for (const ViaInst& v : d.vias) {
-        for (size_t k = 1; k < v.pads.size(); ++k) {
-            int na = padNode[v.pads[k - 1]], nb = padNode[v.pads[k]];
-            double ohm = (v.nCuts > 0 && t.cutR.count(v.cutLayer)) ? t.cutR.at(v.cutLayer) / v.nCuts : 0;
-            if (ohm > 0) viaEdges.push_back({v.id, na, nb, ohm});
-            else merges.push_back({na, nb});
+    for (const Via& via : design.vias) {
+        for (size_t idx = 1; idx < via.padShapeIds.size(); ++idx) {
+            int rawA = rawNodeOfPad[via.padShapeIds[idx - 1]], rawB = rawNodeOfPad[via.padShapeIds[idx]];
+            double ohms = (via.cutCount > 0 && tech.viaCutResistance.count(via.cutLayer)) ? tech.viaCutResistance.at(via.cutLayer) / via.cutCount : 0;
+            if (ohms > 0) viaEdges.push_back({via.id, rawA, rawB, ohms});
+            else mergedRawPairs.push_back({rawA, rawB});
         }
     }
 
     // ---- collapse merged raw nodes ----
-    DSU u((int)raw.size());
-    for (auto& mg : merges) u.join(mg.first, mg.second);
-    vector<int> nodeOf(raw.size(), -1);
-    for (int r = 0; r < (int)raw.size(); ++r) {
-        int root = u.find(r);
-        if (nodeOf[root] < 0) {
-            RCNode n;
-            n.id = (int)rc.nodes.size();
-            n.x = raw[root].x;
-            n.y = raw[root].y;
-            n.layer = d.segs[raw[root].seg].layer;
-            n.net = d.segs[raw[root].seg].net;
-            n.piece = c.piece[raw[root].seg];
-            rc.nodes.push_back(n);
-            nodeOf[root] = n.id;
+    UnionFind unionFind((int)rawNodes.size());
+    for (auto& mergePair : mergedRawPairs) unionFind.unite(mergePair.first, mergePair.second);
+    vector<int> finalNodeOfRaw(rawNodes.size(), -1);
+    for (int rawId = 0; rawId < (int)rawNodes.size(); ++rawId) {
+        int rootRaw = unionFind.findRoot(rawId);
+        if (finalNodeOfRaw[rootRaw] < 0) {
+            RCNode node;
+            node.id = (int)network.nodes.size();
+            node.x = rawNodes[rootRaw].x;
+            node.y = rawNodes[rootRaw].y;
+            node.layer = design.shapes[rawNodes[rootRaw].shapeId].layer;
+            node.net = design.shapes[rawNodes[rootRaw].shapeId].net;
+            node.pieceId = conn.pieceOfShape[rawNodes[rootRaw].shapeId];
+            network.nodes.push_back(node);
+            finalNodeOfRaw[rootRaw] = node.id;
         }
-        nodeOf[r] = nodeOf[root];
+        finalNodeOfRaw[rawId] = finalNodeOfRaw[rootRaw];
     }
 
     // ---- wire resistors ----
-    for (const Segment& s : d.segs) {
-        if (s.isVia || s.dir == 'N') continue;
-        vector<int> cuts = wireCuts[s.id];
-        auto key = [&](int r) { return s.dir == 'H' ? raw[r].x : raw[r].y; };
-        sort(cuts.begin(), cuts.end(), [&](int a, int b) { return key(a) < key(b); });
-        double rs = t.layers[s.layer].rsheet;
-        if (rs <= 0) ++rc.nZeroR;
-        for (size_t k = 0; k + 1 < cuts.size(); ++k) {
-            RCRes r;
-            r.a = nodeOf[cuts[k]];
-            r.b = nodeOf[cuts[k + 1]];
-            r.len = key(cuts[k + 1]) - key(cuts[k]);
-            r.width = s.width;
-            r.ohm = rs * r.len / s.width;
-            r.seg = s.id;
-            r.layer = s.layer;
-            r.x1 = raw[cuts[k]].x; r.y1 = raw[cuts[k]].y;
-            r.x2 = raw[cuts[k + 1]].x; r.y2 = raw[cuts[k + 1]].y;
-            rc.res.push_back(r);
+    for (const Shape& shape : design.shapes) {
+        if (shape.isVia || shape.direction == 'N') continue;
+        vector<int> sortedCuts = cutsOnWire[shape.id];
+        auto positionAlong = [&](int rawId) { return shape.direction == 'H' ? rawNodes[rawId].x : rawNodes[rawId].y; };
+        sort(sortedCuts.begin(), sortedCuts.end(), [&](int left, int right) { return positionAlong(left) < positionAlong(right); });
+        double sheetRes = tech.layers[shape.layer].sheetResistance;
+        if (sheetRes <= 0) ++network.zeroResistanceWires;
+        for (size_t idx = 0; idx + 1 < sortedCuts.size(); ++idx) {
+            Resistor resistor;
+            resistor.nodeA = finalNodeOfRaw[sortedCuts[idx]];
+            resistor.nodeB = finalNodeOfRaw[sortedCuts[idx + 1]];
+            resistor.length = positionAlong(sortedCuts[idx + 1]) - positionAlong(sortedCuts[idx]);
+            resistor.width = shape.width;
+            resistor.ohms = sheetRes * resistor.length / shape.width;
+            resistor.wireShapeId = shape.id;
+            resistor.layer = shape.layer;
+            resistor.startX = rawNodes[sortedCuts[idx]].x; resistor.startY = rawNodes[sortedCuts[idx]].y;
+            resistor.endX = rawNodes[sortedCuts[idx + 1]].x; resistor.endY = rawNodes[sortedCuts[idx + 1]].y;
+            network.resistors.push_back(resistor);
         }
     }
-    for (auto& e : viaEdges) {
-        RCRes r;
-        r.a = nodeOf[e.na];
-        r.b = nodeOf[e.nb];
-        r.ohm = e.ohm;
-        r.via = e.via;
-        r.layer = d.segs[raw[e.na].seg].layer;
-        r.x1 = raw[e.na].x; r.y1 = raw[e.na].y;
-        r.x2 = raw[e.nb].x; r.y2 = raw[e.nb].y;
-        rc.res.push_back(r);
+    for (auto& edge : viaEdges) {
+        Resistor resistor;
+        resistor.nodeA = finalNodeOfRaw[edge.rawA];
+        resistor.nodeB = finalNodeOfRaw[edge.rawB];
+        resistor.ohms = edge.ohms;
+        resistor.viaIndex = edge.viaIndex;
+        resistor.layer = design.shapes[rawNodes[edge.rawA].shapeId].layer;
+        resistor.startX = rawNodes[edge.rawA].x; resistor.startY = rawNodes[edge.rawA].y;
+        resistor.endX = rawNodes[edge.rawB].x; resistor.endY = rawNodes[edge.rawB].y;
+        network.resistors.push_back(resistor);
     }
-    map<tuple<int, int, int, char>, int> capIndex;  // caps between the same two nodes from the same pair add up
-    for (auto& pc : pend) {
-        int na = nodeOf[pc.ra], nb = nodeOf[pc.rb];
-        auto key = make_tuple(min(na, nb), max(na, nb), pc.pair, pc.kind);
-        auto it = capIndex.find(key);
-        if (it != capIndex.end()) { rc.caps[it->second].fF += pc.fF; continue; }
-        RCCap cp;
-        cp.a = na;
-        cp.b = nb;
-        cp.fF = pc.fF;
-        cp.pair = pc.pair;
-        cp.kind = pc.kind;
-        capIndex[key] = (int)rc.caps.size();
-        rc.caps.push_back(cp);
+    map<tuple<int, int, int, char>, int> capIndexByKey;  // caps between the same two nodes from the same pair add up
+    for (auto& pendingCap : pendingCaps) {
+        int nodeA = finalNodeOfRaw[pendingCap.rawA], nodeB = finalNodeOfRaw[pendingCap.rawB];
+        auto capKey = make_tuple(min(nodeA, nodeB), max(nodeA, nodeB), pendingCap.pairIndex, pendingCap.kind);
+        auto existingCap = capIndexByKey.find(capKey);
+        if (existingCap != capIndexByKey.end()) { network.capacitors[existingCap->second].capFF += pendingCap.capFF; continue; }
+        Capacitor cap;
+        cap.nodeA = nodeA;
+        cap.nodeB = nodeB;
+        cap.capFF = pendingCap.capFF;
+        cap.pairIndex = pendingCap.pairIndex;
+        cap.kind = pendingCap.kind;
+        capIndexByKey[capKey] = (int)network.capacitors.size();
+        network.capacitors.push_back(cap);
     }
-    return rc;
+    return network;
 }
 
 // The caps of the network must add up, per net pair, to what the extractor reported (sidewall and overlap separately).
-inline bool checkCaps(const Design& d, const RCNet& rc, const CouplingMap& cm, double* worst = nullptr) {
-    map<NetPair, Coupling> sum;
-    for (auto& cp : rc.caps) {
-        int na = rc.nodes[cp.a].net, nb = rc.nodes[cp.b].net;
-        Coupling& c = sum[NetPair(min(na, nb), max(na, nb))];
-        (cp.kind == 's' ? c.side : c.overlap) += cp.fF;
+inline bool checkCapsMatchCoupling(const Design& design, const RCNetwork& network, const CouplingMap& couplings, double* worstOut = nullptr) {
+    map<NetPair, Coupling> capSumByNetPair;
+    for (auto& cap : network.capacitors) {
+        int netA = network.nodes[cap.nodeA].net, netB = network.nodes[cap.nodeB].net;
+        Coupling& pairSum = capSumByNetPair[NetPair(min(netA, netB), max(netA, netB))];
+        (cap.kind == 's' ? pairSum.sidewallFF : pairSum.overlapFF) += cap.capFF;
     }
-    double w = 0;
+    double worstRelDiff = 0;
     bool ok = true;
-    auto rel = [](double x, double y) { return fabs(x - y) / max(1e-30, max(fabs(x), fabs(y))); };
-    for (auto& kv : cm) {
-        const Coupling& g = sum[kv.first];
-        double e1 = kv.second.side > 0 || g.side > 0 ? rel(g.side, kv.second.side) : 0;
-        double e2 = kv.second.overlap > 0 || g.overlap > 0 ? rel(g.overlap, kv.second.overlap) : 0;
-        w = max(w, max(e1, e2));
+    auto relativeDiff = [](double first, double second) { return fabs(first - second) / max(1e-30, max(fabs(first), fabs(second))); };
+    for (auto& entry : couplings) {
+        const Coupling& capSum = capSumByNetPair[entry.first];
+        double sideDiff = entry.second.sidewallFF > 0 || capSum.sidewallFF > 0 ? relativeDiff(capSum.sidewallFF, entry.second.sidewallFF) : 0;
+        double overlapDiff = entry.second.overlapFF > 0 || capSum.overlapFF > 0 ? relativeDiff(capSum.overlapFF, entry.second.overlapFF) : 0;
+        worstRelDiff = max(worstRelDiff, max(sideDiff, overlapDiff));
     }
-    for (auto& kv : sum) if (!cm.count(kv.first) && (kv.second.side > 0 || kv.second.overlap > 0)) { ok = false; w = 1; }
-    if (w > 1e-9) ok = false;
-    if (worst) *worst = w;
-    (void)d;
+    for (auto& entry : capSumByNetPair) if (!couplings.count(entry.first) && (entry.second.sidewallFF > 0 || entry.second.overlapFF > 0)) { ok = false; worstRelDiff = 1; }
+    if (worstRelDiff > 1e-9) ok = false;
+    if (worstOut) *worstOut = worstRelDiff;
+    (void)design;
     return ok;
 }
 
 // The resistor graph must hold together exactly as the connectivity says: one component per piece.
-inline bool checkRC(const Design& d, const Connectivity& c, const RCNet& rc) {
-    DSU u((int)rc.nodes.size());
-    for (auto& r : rc.res) u.join(r.a, r.b);
-    vector<int> compOfPiece(c.nPieces, -1);
+inline bool checkOneComponentPerPiece(const Design& design, const Connectivity& conn, const RCNetwork& network) {
+    UnionFind unionFind((int)network.nodes.size());
+    for (auto& resistor : network.resistors) unionFind.unite(resistor.nodeA, resistor.nodeB);
+    vector<int> componentOfPiece(conn.pieceCount, -1);
     bool ok = true;
-    for (auto& n : rc.nodes) {
-        int root = u.find(n.id);
-        if (compOfPiece[n.piece] < 0) compOfPiece[n.piece] = root;
-        else if (compOfPiece[n.piece] != root) ok = false;  // a piece fell apart
+    for (auto& node : network.nodes) {
+        int root = unionFind.findRoot(node.id);
+        if (componentOfPiece[node.pieceId] < 0) componentOfPiece[node.pieceId] = root;
+        else if (componentOfPiece[node.pieceId] != root) ok = false;  // a piece fell apart
     }
-    set<int> seen;
-    for (int p = 0; p < c.nPieces; ++p)
-        if (compOfPiece[p] >= 0 && !seen.insert(compOfPiece[p]).second) ok = false;  // two pieces merged
-    (void)d;
+    set<int> usedComponents;
+    for (int pieceId = 0; pieceId < conn.pieceCount; ++pieceId)
+        if (componentOfPiece[pieceId] >= 0 && !usedComponents.insert(componentOfPiece[pieceId]).second) ok = false;  // two pieces merged
+    (void)design;
     return ok;
 }
 
-inline void reportRC(const Design& d, const Tech& t, const RCNet& rc) {
-    printf("\nResistor network (R only): %zu nodes, %zu resistors\n", rc.nodes.size(), rc.res.size());
-    if (rc.nZeroR) printf("  warning: %d wire(s) on layers with no RSHEET have R = 0\n", rc.nZeroR);
-    for (size_t net = 0; net < d.netNames.size(); ++net) {
-        int nn = 0, nr = 0;
-        double tot = 0;
-        for (auto& n : rc.nodes) if (n.net == (int)net) ++nn;
-        for (auto& r : rc.res) if (rc.nodes[r.a].net == (int)net) { ++nr; tot += r.ohm; }
-        if (!nn) continue;
-        printf("  net %-8s %3d nodes %3d resistors  sum of all R = %.4f ohm\n", d.netNames[net].c_str(), nn, nr, tot);
+inline void printRCNetwork(const Design& design, const Tech& tech, const RCNetwork& network) {
+    printf("\nResistor network (R only): %zu nodes, %zu resistors\n", network.nodes.size(), network.resistors.size());
+    if (network.zeroResistanceWires) printf("  warning: %d wire(s) on layers with no RSHEET have R = 0\n", network.zeroResistanceWires);
+    for (size_t netId = 0; netId < design.netNames.size(); ++netId) {
+        int nodeCount = 0, resistorCount = 0;
+        double totalOhms = 0;
+        for (auto& node : network.nodes) if (node.net == (int)netId) ++nodeCount;
+        for (auto& resistor : network.resistors) if (network.nodes[resistor.nodeA].net == (int)netId) { ++resistorCount; totalOhms += resistor.ohms; }
+        if (!nodeCount) continue;
+        printf("  net %-8s %3d nodes %3d resistors  sum of all R = %.4f ohm\n", design.netNames[netId].c_str(), nodeCount, resistorCount, totalOhms);
     }
-    printf("  coupling capacitors: %zu\n", rc.caps.size());
-    if (t.minRun > 0) printf("  MIN_RUN %.4g um: %d facing run%s shorter than that attached to existing nodes (no cuts of their own)\n",
-                             t.minRun, rc.nSliverCaps, rc.nSliverCaps == 1 ? "" : "s");
-    if (rc.res.size() <= 40) {
-        for (auto& r : rc.res) {
-            if (r.via >= 0) printf("    n%-3d -- n%-3d  %10.4f ohm   via %s\n", r.a, r.b, r.ohm, d.vias[r.via].name.c_str());
-            else printf("    n%-3d -- n%-3d  %10.4f ohm   %s wire %d  L=%.3f W=%.3f\n", r.a, r.b, r.ohm,
-                        t.layers[r.layer].name.c_str(), r.seg, r.len, r.width);
+    printf("  coupling capacitors: %zu\n", network.capacitors.size());
+    if (tech.minRunLength > 0) printf("  MIN_RUN %.4g um: %d facing run%s shorter than that attached to existing nodes (no cuts of their own)\n",
+                             tech.minRunLength, network.sliverCapCount, network.sliverCapCount == 1 ? "" : "s");
+    if (network.resistors.size() <= 40) {
+        for (auto& resistor : network.resistors) {
+            if (resistor.viaIndex >= 0) printf("    n%-3d -- n%-3d  %10.4f ohm   via %s\n", resistor.nodeA, resistor.nodeB, resistor.ohms, design.vias[resistor.viaIndex].name.c_str());
+            else printf("    n%-3d -- n%-3d  %10.4f ohm   %s wire %d  L=%.3f W=%.3f\n", resistor.nodeA, resistor.nodeB, resistor.ohms,
+                        tech.layers[resistor.layer].name.c_str(), resistor.wireShapeId, resistor.length, resistor.width);
         }
     }
 }

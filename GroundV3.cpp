@@ -1,5 +1,5 @@
 // GroundV3.cpp -- ground (substrate) capacitance, model v3 (GROUND_MODEL V3, GROUND_V3_FILE).
-// Included by Pex_Test.cpp (unity build) after Interlayer.cpp (uses ILFinder).
+// Included by Pex_Test.cpp (unity build) after Pair_Types.cpp (uses ShapeFinder).
 //
 // Per connected piece of a net on a layer (its rectangles that touch or overlap), everything exact on rectangles:
 //   ground = (CA * area + CS * outline + CC * convex corners) * S,   S = min(1, exp(c . x))
@@ -15,272 +15,272 @@
 // The same definitions are in Cap_Table_Generator/ground_shape.py, which the model was fitted with.
 #pragma once
 
-struct G3Layer {
-    bool ok = false;
-    double H = 0, minSp = 0, cA = 0, cS = 0, cC = 0, capCov = 0.6, gapMin = 1.0, gapMax = 6.0;
-    double c[14] = {0};
+struct GroundLayerModel {
+    bool loaded = false;
+    double heightAboveSubstrate = 0, minSpacing = 0, coefArea = 0, coefOutline = 0, coefCorner = 0, coverageCap = 0.6, gapMin = 1.0, gapMax = 6.0;
+    double shieldCoefs[14] = {0};
 };
 
-struct G3Tables {
-    vector<G3Layer> L;
-    double ds = 0.02;
+struct GroundTables {
+    vector<GroundLayerModel> byLayer;
+    double outlineStep = 0.02;
     bool loaded = false;
 };
 
-inline bool loadGroundV3(const string& path, const vector<Layer>& layers, G3Tables& T) {
-    ifstream f(path);
-    if (!f) { fprintf(stderr, "error: cannot open GROUND_V3_FILE '%s'\n", path.c_str()); return false; }
-    T.L.assign(layers.size(), G3Layer());
-    string line; int ln = 0, blocks = 0; G3Layer* G = nullptr; bool coef = false;
-    auto fail = [&](const string& m) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), ln, m.c_str()); return false; };
-    while (getline(f, line)) {
-        ++ln;
-        size_t h = line.find('#');
-        if (h != string::npos) line.erase(h);
-        istringstream ss(line);
-        string kw;
-        if (!(ss >> kw)) continue;
-        if (kw == "DS" && !G) { if (!(ss >> T.ds) || T.ds <= 0) return fail("expected: DS <um>");
-        } else if (kw == "GROUNDV3") {
-            string n; ss >> n;
-            int i = -1;
-            for (size_t k = 0; k < layers.size(); ++k) if (layers[k].name == n) i = (int)k;
-            if (i < 0) { fprintf(stderr, "warning: %s:%d: layer '%s' not in the tech file, skipped\n", path.c_str(), ln, n.c_str());
-                         static G3Layer dummy; G = &dummy; *G = G3Layer(); coef = false; continue; }
-            G = &T.L[i]; *G = G3Layer(); coef = false;
-        } else if (!G) { return fail("'" + kw + "' outside a GROUNDV3 block");
-        } else if (kw == "END") {
-            if (G->H <= 0 || G->minSp <= 0 || !coef) return fail("GROUNDV3 needs H, MINSP and COEF");
-            G->ok = true; G = nullptr; ++blocks;
-        } else if (kw == "H") { ss >> G->H;
-        } else if (kw == "MINSP") { ss >> G->minSp;
-        } else if (kw == "CA") { ss >> G->cA;
-        } else if (kw == "CS") { ss >> G->cS;
-        } else if (kw == "CC") { ss >> G->cC;
-        } else if (kw == "CAPCOV") { ss >> G->capCov;
-        } else if (kw == "GAPMIN") { ss >> G->gapMin;
-        } else if (kw == "GAPMAX") { ss >> G->gapMax;
-        } else if (kw == "COEF") {
-            for (int k = 0; k < 14; ++k) if (!(ss >> G->c[k])) return fail("COEF needs 14 numbers");
-            coef = true;
-        } else return fail("unknown keyword '" + kw + "'");
+inline bool loadGroundModel(const string& path, const vector<Layer>& layers, GroundTables& tables) {
+    ifstream file(path);
+    if (!file) { fprintf(stderr, "error: cannot open GROUND_V3_FILE '%s'\n", path.c_str()); return false; }
+    tables.byLayer.assign(layers.size(), GroundLayerModel());
+    string line; int lineNumber = 0, blockCount = 0; GroundLayerModel* current = nullptr; bool haveCoefs = false;
+    auto fail = [&](const string& message) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNumber, message.c_str()); return false; };
+    while (getline(file, line)) {
+        ++lineNumber;
+        size_t commentStart = line.find('#');
+        if (commentStart != string::npos) line.erase(commentStart);
+        istringstream lineStream(line);
+        string keyword;
+        if (!(lineStream >> keyword)) continue;
+        if (keyword == "DS" && !current) { if (!(lineStream >> tables.outlineStep) || tables.outlineStep <= 0) return fail("expected: DS <um>");
+        } else if (keyword == "GROUNDV3") {
+            string layerName; lineStream >> layerName;
+            int layerIdx = -1;
+            for (size_t idx = 0; idx < layers.size(); ++idx) if (layers[idx].name == layerName) layerIdx = (int)idx;
+            if (layerIdx < 0) { fprintf(stderr, "warning: %s:%d: layer '%s' not in the tech file, skipped\n", path.c_str(), lineNumber, layerName.c_str());
+                         static GroundLayerModel skippedLayer; current = &skippedLayer; *current = GroundLayerModel(); haveCoefs = false; continue; }
+            current = &tables.byLayer[layerIdx]; *current = GroundLayerModel(); haveCoefs = false;
+        } else if (!current) { return fail("'" + keyword + "' outside a GROUNDV3 block");
+        } else if (keyword == "END") {
+            if (current->heightAboveSubstrate <= 0 || current->minSpacing <= 0 || !haveCoefs) return fail("GROUNDV3 needs H, MINSP and COEF");
+            current->loaded = true; current = nullptr; ++blockCount;
+        } else if (keyword == "H") { lineStream >> current->heightAboveSubstrate;
+        } else if (keyword == "MINSP") { lineStream >> current->minSpacing;
+        } else if (keyword == "CA") { lineStream >> current->coefArea;
+        } else if (keyword == "CS") { lineStream >> current->coefOutline;
+        } else if (keyword == "CC") { lineStream >> current->coefCorner;
+        } else if (keyword == "CAPCOV") { lineStream >> current->coverageCap;
+        } else if (keyword == "GAPMIN") { lineStream >> current->gapMin;
+        } else if (keyword == "GAPMAX") { lineStream >> current->gapMax;
+        } else if (keyword == "COEF") {
+            for (int idx = 0; idx < 14; ++idx) if (!(lineStream >> current->shieldCoefs[idx])) return fail("COEF needs 14 numbers");
+            haveCoefs = true;
+        } else return fail("unknown keyword '" + keyword + "'");
     }
-    if (G) return fail("GROUNDV3 without END");
-    if (!blocks) return fail("no GROUNDV3 blocks");
-    T.loaded = true;
+    if (current) return fail("GROUNDV3 without END");
+    if (!blockCount) return fail("no GROUNDV3 blocks");
+    tables.loaded = true;
     return true;
 }
 
 // ---- exact areas on a compressed grid -------------------------------------------------------------------------
-struct G3Grid {
-    vector<double> xs, ys;
-    void build(const vector<const vector<Rect>*>& sets) {
-        xs.clear(); ys.clear();
-        for (auto* s : sets) for (const Rect& r : *s) { xs.push_back(r.x1); xs.push_back(r.x2); ys.push_back(r.y1); ys.push_back(r.y2); }
-        sort(xs.begin(), xs.end()); xs.erase(unique(xs.begin(), xs.end()), xs.end());
-        sort(ys.begin(), ys.end()); ys.erase(unique(ys.begin(), ys.end()), ys.end());
+struct CompressedGrid {
+    vector<double> xLines, yLines;
+    void build(const vector<const vector<Rect>*>& rectSets) {
+        xLines.clear(); yLines.clear();
+        for (auto* rectSet : rectSets) for (const Rect& rect : *rectSet) { xLines.push_back(rect.xMin); xLines.push_back(rect.xMax); yLines.push_back(rect.yMin); yLines.push_back(rect.yMax); }
+        sort(xLines.begin(), xLines.end()); xLines.erase(unique(xLines.begin(), xLines.end()), xLines.end());
+        sort(yLines.begin(), yLines.end()); yLines.erase(unique(yLines.begin(), yLines.end()), yLines.end());
     }
-    int nx() const { return max(0, (int)xs.size() - 1); }
-    int ny() const { return max(0, (int)ys.size() - 1); }
+    int cellCountX() const { return max(0, (int)xLines.size() - 1); }
+    int cellCountY() const { return max(0, (int)yLines.size() - 1); }
     // cell coverage by rects (every rect edge is a grid line)
-    vector<char> cover(const vector<Rect>& rects) const {
-        int X = nx(), Y = ny();
-        vector<int> d((size_t)(X + 1) * (Y + 1), 0);
-        auto at = [&](int i, int j) -> int& { return d[(size_t)i * (Y + 1) + j]; };
-        for (const Rect& r : rects) {
-            int i1 = (int)(lower_bound(xs.begin(), xs.end(), r.x1) - xs.begin());
-            int i2 = (int)(lower_bound(xs.begin(), xs.end(), r.x2) - xs.begin());
-            int j1 = (int)(lower_bound(ys.begin(), ys.end(), r.y1) - ys.begin());
-            int j2 = (int)(lower_bound(ys.begin(), ys.end(), r.y2) - ys.begin());
-            if (i2 <= i1 || j2 <= j1) continue;
-            at(i1, j1) += 1; at(i2, j1) -= 1; at(i1, j2) -= 1; at(i2, j2) += 1;
+    vector<char> coverage(const vector<Rect>& rects) const {
+        int nxCells = cellCountX(), nyCells = cellCountY();
+        vector<int> diff((size_t)(nxCells + 1) * (nyCells + 1), 0);
+        auto diffAt = [&](int ix, int iy) -> int& { return diff[(size_t)ix * (nyCells + 1) + iy]; };
+        for (const Rect& rect : rects) {
+            int ixLow = (int)(lower_bound(xLines.begin(), xLines.end(), rect.xMin) - xLines.begin());
+            int ixHigh = (int)(lower_bound(xLines.begin(), xLines.end(), rect.xMax) - xLines.begin());
+            int iyLow = (int)(lower_bound(yLines.begin(), yLines.end(), rect.yMin) - yLines.begin());
+            int iyHigh = (int)(lower_bound(yLines.begin(), yLines.end(), rect.yMax) - yLines.begin());
+            if (ixHigh <= ixLow || iyHigh <= iyLow) continue;
+            diffAt(ixLow, iyLow) += 1; diffAt(ixHigh, iyLow) -= 1; diffAt(ixLow, iyHigh) -= 1; diffAt(ixHigh, iyHigh) += 1;
         }
-        vector<char> c((size_t)X * Y, 0);
-        for (int i = 0; i <= X; ++i)
-            for (int j = 0; j <= Y; ++j) {
-                int v = at(i, j);
-                if (i) v += at(i - 1, j);
-                if (j) v += at(i, j - 1);
-                if (i && j) v -= at(i - 1, j - 1);
-                at(i, j) = v;
-                if (i < X && j < Y) c[(size_t)i * Y + j] = v > 0;
+        vector<char> covered((size_t)nxCells * nyCells, 0);
+        for (int ix = 0; ix <= nxCells; ++ix)
+            for (int iy = 0; iy <= nyCells; ++iy) {
+                int count = diffAt(ix, iy);
+                if (ix) count += diffAt(ix - 1, iy);
+                if (iy) count += diffAt(ix, iy - 1);
+                if (ix && iy) count -= diffAt(ix - 1, iy - 1);
+                diffAt(ix, iy) = count;
+                if (ix < nxCells && iy < nyCells) covered[(size_t)ix * nyCells + iy] = count > 0;
             }
-        return c;
+        return covered;
     }
-    double cell(int i, int j) const { return (xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]); }
+    double cellArea(int ix, int iy) const { return (xLines[ix + 1] - xLines[ix]) * (yLines[iy + 1] - yLines[iy]); }
 };
 
-static vector<Rect> g3Clip(const vector<Rect>& v, const Rect& b) {
-    vector<Rect> o;
-    for (const Rect& r : v) {
-        Rect c{max(r.x1, b.x1), max(r.y1, b.y1), min(r.x2, b.x2), min(r.y2, b.y2)};
-        if (c.x2 > c.x1 && c.y2 > c.y1) o.push_back(c);
+static vector<Rect> clipRects(const vector<Rect>& rects, const Rect& box) {
+    vector<Rect> clipped;
+    for (const Rect& rect : rects) {
+        Rect clippedRect{max(rect.xMin, box.xMin), max(rect.yMin, box.yMin), min(rect.xMax, box.xMax), min(rect.yMax, box.yMax)};
+        if (clippedRect.xMax > clippedRect.xMin && clippedRect.yMax > clippedRect.yMin) clipped.push_back(clippedRect);
     }
-    return o;
+    return clipped;
 }
 
-struct G3Feat { double A = 0, P = 0, rs = 0, rb = 0, ra = 0, gap = 0; int K = 0; };
+struct PieceFeatures { double area = 0, outline = 0, sameLayerCover = 0, belowCover = 0, aboveCover = 0, meanGap = 0; int convexCorners = 0; };
 
 // features of one piece C; others / below / above already clipped to the grown bounding box
-static G3Feat g3Features(const vector<Rect>& C, const vector<Rect>& others, const vector<Rect>& below,
-                         const vector<Rect>& above, double H, double s, double ds) {
-    G3Feat f;
+static PieceFeatures pieceFeatures(const vector<Rect>& pieceRects, const vector<Rect>& others, const vector<Rect>& below,
+                         const vector<Rect>& above, double height, double minSpacing, double step) {
+    PieceFeatures feats;
     // outline, area and convex corners of the union of C
-    G3Grid g; g.build({&C});
-    vector<char> in = g.cover(C);
-    int X = g.nx(), Y = g.ny();
-    auto I = [&](int i, int j) -> bool { return i >= 0 && j >= 0 && i < X && j < Y && in[(size_t)i * Y + j]; };
-    struct Seg { double x1, y1, x2, y2; };
-    vector<Seg> segs;
-    for (int i = 0; i < X; ++i) for (int j = 0; j < Y; ++j) if (I(i, j)) f.A += g.cell(i, j);
-    for (int i = 0; i <= X; ++i) for (int j = 0; j < Y; ++j)        // vertical boundary lines x = xs[i]
-        if (I(i - 1, j) != I(i, j)) segs.push_back({g.xs[i], g.ys[j], g.xs[i], g.ys[j + 1]});
-    for (int i = 0; i < X; ++i) for (int j = 0; j <= Y; ++j)        // horizontal boundary lines y = ys[j]
-        if (I(i, j - 1) != I(i, j)) segs.push_back({g.xs[i], g.ys[j], g.xs[i + 1], g.ys[j]});
-    for (int i = 0; i <= X; ++i) for (int j = 0; j <= Y; ++j)
-        if ((int)I(i - 1, j - 1) + (int)I(i, j - 1) + (int)I(i - 1, j) + (int)I(i, j) == 1) ++f.K;
-    for (auto& a : segs) f.P += fabs(a.x2 - a.x1) + fabs(a.y2 - a.y1);
+    CompressedGrid grid; grid.build({&pieceRects});
+    vector<char> inside = grid.coverage(pieceRects);
+    int nxCells = grid.cellCountX(), nyCells = grid.cellCountY();
+    auto isInside = [&](int ix, int iy) -> bool { return ix >= 0 && iy >= 0 && ix < nxCells && iy < nyCells && inside[(size_t)ix * nyCells + iy]; };
+    struct Edge { double startX, startY, endX, endY; };
+    vector<Edge> outlineEdges;
+    for (int ix = 0; ix < nxCells; ++ix) for (int iy = 0; iy < nyCells; ++iy) if (isInside(ix, iy)) feats.area += grid.cellArea(ix, iy);
+    for (int ix = 0; ix <= nxCells; ++ix) for (int iy = 0; iy < nyCells; ++iy)        // vertical boundary lines x = xs[i]
+        if (isInside(ix - 1, iy) != isInside(ix, iy)) outlineEdges.push_back({grid.xLines[ix], grid.yLines[iy], grid.xLines[ix], grid.yLines[iy + 1]});
+    for (int ix = 0; ix < nxCells; ++ix) for (int iy = 0; iy <= nyCells; ++iy)        // horizontal boundary lines y = ys[j]
+        if (isInside(ix, iy - 1) != isInside(ix, iy)) outlineEdges.push_back({grid.xLines[ix], grid.yLines[iy], grid.xLines[ix + 1], grid.yLines[iy]});
+    for (int ix = 0; ix <= nxCells; ++ix) for (int iy = 0; iy <= nyCells; ++iy)
+        if ((int)isInside(ix - 1, iy - 1) + (int)isInside(ix, iy - 1) + (int)isInside(ix - 1, iy) + (int)isInside(ix, iy) == 1) ++feats.convexCorners;
+    for (auto& edge : outlineEdges) feats.outline += fabs(edge.endX - edge.startX) + fabs(edge.endY - edge.startY);
     // footprint coverages
-    vector<Rect> Gr;
-    for (const Rect& r : C) Gr.push_back(r.expanded(H));
+    vector<Rect> grownRects;
+    for (const Rect& rect : pieceRects) grownRects.push_back(rect.expanded(height));
     {
-        G3Grid q; q.build({&Gr, &C, &others});
-        vector<char> F = q.cover(Gr), c = q.cover(C), o = q.cover(others);
-        double aR = 0, aO = 0;
-        for (int i = 0; i < q.nx(); ++i) for (int j = 0; j < q.ny(); ++j) {
-            size_t k = (size_t)i * q.ny() + j;
-            if (F[k] && !c[k]) { double a = q.cell(i, j); aR += a; if (o[k]) aO += a; }
+        CompressedGrid footGrid; footGrid.build({&grownRects, &pieceRects, &others});
+        vector<char> inFootprint = footGrid.coverage(grownRects), inPiece = footGrid.coverage(pieceRects), inOthers = footGrid.coverage(others);
+        double freeArea = 0, otherArea = 0;
+        for (int ix = 0; ix < footGrid.cellCountX(); ++ix) for (int iy = 0; iy < footGrid.cellCountY(); ++iy) {
+            size_t cellIdx = (size_t)ix * footGrid.cellCountY() + iy;
+            if (inFootprint[cellIdx] && !inPiece[cellIdx]) { double cellArea = footGrid.cellArea(ix, iy); freeArea += cellArea; if (inOthers[cellIdx]) otherArea += cellArea; }
         }
-        f.rs = aR > 0 ? aO / aR : 0.0;
+        feats.sameLayerCover = freeArea > 0 ? otherArea / freeArea : 0.0;
     }
-    auto fpCov = [&](const vector<Rect>& v) {
-        if (v.empty()) return 0.0;
-        G3Grid q; q.build({&Gr, &v});
-        vector<char> F = q.cover(Gr), b = q.cover(v);
-        double aF = 0, aB = 0;
-        for (int i = 0; i < q.nx(); ++i) for (int j = 0; j < q.ny(); ++j) {
-            size_t k = (size_t)i * q.ny() + j;
-            if (F[k]) { double a = q.cell(i, j); aF += a; if (b[k]) aB += a; }
+    auto footprintCoverage = [&](const vector<Rect>& rects) {
+        if (rects.empty()) return 0.0;
+        CompressedGrid footGrid; footGrid.build({&grownRects, &rects});
+        vector<char> inFootprint = footGrid.coverage(grownRects), inRects = footGrid.coverage(rects);
+        double footArea = 0, coveredArea = 0;
+        for (int ix = 0; ix < footGrid.cellCountX(); ++ix) for (int iy = 0; iy < footGrid.cellCountY(); ++iy) {
+            size_t cellIdx = (size_t)ix * footGrid.cellCountY() + iy;
+            if (inFootprint[cellIdx]) { double cellArea = footGrid.cellArea(ix, iy); footArea += cellArea; if (inRects[cellIdx]) coveredArea += cellArea; }
         }
-        return aF > 0 ? aB / aF : 0.0;
+        return footArea > 0 ? coveredArea / footArea : 0.0;
     };
-    f.rb = fpCov(below);
-    f.ra = fpCov(above);
+    feats.belowCover = footprintCoverage(below);
+    feats.aboveCover = footprintCoverage(above);
     // mean gap along the outline
-    double sw = 0, sd = 0;
-    for (auto& a : segs) {
-        double L = fabs(a.x2 - a.x1) + fabs(a.y2 - a.y1);
-        int n = max(1, (int)ceil(L / ds - 1e-9));
-        for (int k = 0; k < n; ++k) {
-            double t = (k + 0.5) / n, px = a.x1 + (a.x2 - a.x1) * t, py = a.y1 + (a.y2 - a.y1) * t;
-            double best = H;
-            for (const Rect& r : others) {
-                double dx = max(max(r.x1 - px, 0.0), px - r.x2), dy = max(max(r.y1 - py, 0.0), py - r.y2);
-                double d = sqrt(dx * dx + dy * dy);
-                if (d < best) best = d;
+    double totalLength = 0, weightedGap = 0;
+    for (auto& edge : outlineEdges) {
+        double edgeLength = fabs(edge.endX - edge.startX) + fabs(edge.endY - edge.startY);
+        int samples = max(1, (int)ceil(edgeLength / step - 1e-9));
+        for (int sampleIdx = 0; sampleIdx < samples; ++sampleIdx) {
+            double fraction = (sampleIdx + 0.5) / samples, sampleX = edge.startX + (edge.endX - edge.startX) * fraction, sampleY = edge.startY + (edge.endY - edge.startY) * fraction;
+            double nearest = height;
+            for (const Rect& rect : others) {
+                double dx = max(max(rect.xMin - sampleX, 0.0), sampleX - rect.xMax), dy = max(max(rect.yMin - sampleY, 0.0), sampleY - rect.yMax);
+                double distance = sqrt(dx * dx + dy * dy);
+                if (distance < nearest) nearest = distance;
             }
-            sd += best * (L / n); sw += L / n;
+            weightedGap += nearest * (edgeLength / samples); totalLength += edgeLength / samples;
         }
     }
-    f.gap = sw > 0 ? sd / sw / s : H / s;
-    return f;
+    feats.meanGap = totalLength > 0 ? weightedGap / totalLength / minSpacing : height / minSpacing;
+    return feats;
 }
 
-static double g3S(const G3Layer& G, const G3Feat& f) {
-    double rs = min(f.rs, G.capCov), rb = min(f.rb, G.capCov), ra = min(f.ra, G.capCov);
-    double g = log(min(G.gapMax, max(G.gapMin, f.gap)));
-    double x[14] = {1, rs, rs * rs, rb, rb * rb, ra, ra * ra, rs * rb, rs * ra, rb * ra, g, g * rs, g * rb, g * ra};
-    double e = 0;
-    for (int k = 0; k < 14; ++k) e += G.c[k] * x[k];
-    return min(1.0, exp(e));
+static double shieldFactor(const GroundLayerModel& model, const PieceFeatures& feats) {
+    double cappedSame = min(feats.sameLayerCover, model.coverageCap), cappedBelow = min(feats.belowCover, model.coverageCap), cappedAbove = min(feats.aboveCover, model.coverageCap);
+    double logGap = log(min(model.gapMax, max(model.gapMin, feats.meanGap)));
+    double terms[14] = {1, cappedSame, cappedSame * cappedSame, cappedBelow, cappedBelow * cappedBelow, cappedAbove, cappedAbove * cappedAbove, cappedSame * cappedBelow, cappedSame * cappedAbove, cappedBelow * cappedAbove, logGap, logGap * cappedSame, logGap * cappedBelow, logGap * cappedAbove};
+    double exponent = 0;
+    for (int idx = 0; idx < 14; ++idx) exponent += model.shieldCoefs[idx] * terms[idx];
+    return min(1.0, exp(exponent));
 }
 
 // reflection of r across the die edges: mx, my in {-1, 0, 1} (left/none/right, bottom/none/top)
-static Rect g3Mirror(const Rect& r, const Rect& die, int mx, int my) {
-    Rect o = r;
-    if (mx == -1) { o.x1 = 2 * die.x1 - r.x2; o.x2 = 2 * die.x1 - r.x1; }
-    if (mx == 1) { o.x1 = 2 * die.x2 - r.x2; o.x2 = 2 * die.x2 - r.x1; }
-    if (my == -1) { o.y1 = 2 * die.y1 - r.y2; o.y2 = 2 * die.y1 - r.y1; }
-    if (my == 1) { o.y1 = 2 * die.y2 - r.y2; o.y2 = 2 * die.y2 - r.y1; }
-    return o;
+static Rect mirrorRect(const Rect& rect, const Rect& die, int mirrorX, int mirrorY) {
+    Rect mirrored = rect;
+    if (mirrorX == -1) { mirrored.xMin = 2 * die.xMin - rect.xMax; mirrored.xMax = 2 * die.xMin - rect.xMin; }
+    if (mirrorX == 1) { mirrored.xMin = 2 * die.xMax - rect.xMax; mirrored.xMax = 2 * die.xMax - rect.xMin; }
+    if (mirrorY == -1) { mirrored.yMin = 2 * die.yMin - rect.yMax; mirrored.yMax = 2 * die.yMin - rect.yMin; }
+    if (mirrorY == 1) { mirrored.yMin = 2 * die.yMax - rect.yMax; mirrored.yMax = 2 * die.yMax - rect.yMin; }
+    return mirrored;
 }
 
-struct G3Stats { long pieces = 0; double total = 0, sumIso = 0; };
-G3Stats gG3;
+struct GroundStats { long pieceCount = 0; double totalFF = 0, isolatedFF = 0; };
+GroundStats groundStats;
 
 // ground per net (fF); stats = add to gG3
-inline vector<double> computeGroundV3(const G3Tables& T, const vector<Layer>& layers, const vector<Segment>& segs,
-                                      const ILFinder& find, const Rect& die, bool mirror, int nNets, bool stats) {
-    vector<double> out(nNets, 0.0);
-    static const char* dbg = getenv("GROUND_DEBUG");
-    int nL = (int)layers.size();
+inline vector<double> computeGround(const GroundTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes,
+                                      const ShapeFinder& findNearby, const Rect& die, bool mirror, int netCount, bool collectStats) {
+    vector<double> groundOfNet(netCount, 0.0);
+    static const char* debugEnv = getenv("GROUND_DEBUG");
+    int layerCount = (int)layers.size();
     // metal on a layer within box b: real shapes (ids sorted) and mirror images, all clipped to b
-    auto gather = [&](int layer, const Rect& b, const vector<char>* skip, vector<Rect>& dst) {
-        vector<int> ids;
-        find(layer, b, [&](int id) { ids.push_back(id); });
-        sort(ids.begin(), ids.end());
-        vector<Rect> raw;
-        for (int id : ids) if (!skip || !(*skip)[id]) raw.push_back(segs[id].box);
+    auto gatherMetal = [&](int layer, const Rect& box, const vector<char>* skipShapes, vector<Rect>& dest) {
+        vector<int> shapeIds;
+        findNearby(layer, box, [&](int shapeId) { shapeIds.push_back(shapeId); });
+        sort(shapeIds.begin(), shapeIds.end());
+        vector<Rect> rects;
+        for (int shapeId : shapeIds) if (!skipShapes || !(*skipShapes)[shapeId]) rects.push_back(shapes[shapeId].box);
         if (mirror)
-            for (int mx = -1; mx <= 1; ++mx) for (int my = -1; my <= 1; ++my) {
-                if (!mx && !my) continue;
-                Rect q = g3Mirror(b, die, mx, my);     // shapes whose image falls in b lie in the image of b
-                vector<int> mi;
-                find(layer, q, [&](int id) { mi.push_back(id); });
-                sort(mi.begin(), mi.end());
-                for (int id : mi) raw.push_back(g3Mirror(segs[id].box, die, mx, my));
+            for (int mirrorX = -1; mirrorX <= 1; ++mirrorX) for (int mirrorY = -1; mirrorY <= 1; ++mirrorY) {
+                if (!mirrorX && !mirrorY) continue;
+                Rect mirroredBox = mirrorRect(box, die, mirrorX, mirrorY);     // shapes whose image falls in b lie in the image of b
+                vector<int> mirroredIds;
+                findNearby(layer, mirroredBox, [&](int shapeId) { mirroredIds.push_back(shapeId); });
+                sort(mirroredIds.begin(), mirroredIds.end());
+                for (int shapeId : mirroredIds) rects.push_back(mirrorRect(shapes[shapeId].box, die, mirrorX, mirrorY));
             }
-        vector<Rect> c = g3Clip(raw, b);
-        dst.insert(dst.end(), c.begin(), c.end());
+        vector<Rect> clipped = clipRects(rects, box);
+        dest.insert(dest.end(), clipped.begin(), clipped.end());
     };
-    vector<char> own(segs.size(), 0);
-    for (int l = 0; l < nL && l < (int)T.L.size(); ++l) {
-        const G3Layer& G = T.L[l];
-        if (!G.ok) continue;
-        vector<int> ids;
-        for (const Segment& s : segs) if (s.layer == l && s.box.x2 > s.box.x1 && s.box.y2 > s.box.y1) ids.push_back(s.id);
+    vector<char> inCurrentPiece(shapes.size(), 0);
+    for (int layerIdx = 0; layerIdx < layerCount && layerIdx < (int)tables.byLayer.size(); ++layerIdx) {
+        const GroundLayerModel& model = tables.byLayer[layerIdx];
+        if (!model.loaded) continue;
+        vector<int> shapeIds;
+        for (const Shape& shape : shapes) if (shape.layer == layerIdx && shape.box.xMax > shape.box.xMin && shape.box.yMax > shape.box.yMin) shapeIds.push_back(shape.id);
         // pieces: same-net shapes that touch or overlap (union-find over tree neighbours)
-        unordered_map<int, int> par;
-        for (int id : ids) par[id] = id;
-        function<int(int)> root = [&](int a) { while (par[a] != a) { par[a] = par[par[a]]; a = par[a]; } return a; };
-        for (int id : ids) {
-            const Segment& s = segs[id];
-            find(l, s.box, [&](int o) {
-                if (o != id && segs[o].net == s.net && par.count(o) && overlapsClosed(segs[o].box, s.box)) {
-                    int a = root(id), b = root(o);
-                    if (a != b) par[max(a, b)] = min(a, b);
+        unordered_map<int, int> parent;
+        for (int shapeId : shapeIds) parent[shapeId] = shapeId;
+        function<int(int)> findRoot = [&](int item) { while (parent[item] != item) { parent[item] = parent[parent[item]]; item = parent[item]; } return item; };
+        for (int shapeId : shapeIds) {
+            const Shape& shape = shapes[shapeId];
+            findNearby(layerIdx, shape.box, [&](int otherId) {
+                if (otherId != shapeId && shapes[otherId].net == shape.net && parent.count(otherId) && rectsTouch(shapes[otherId].box, shape.box)) {
+                    int rootA = findRoot(shapeId), rootB = findRoot(otherId);
+                    if (rootA != rootB) parent[max(rootA, rootB)] = min(rootA, rootB);
                 }
             });
         }
-        map<int, vector<int>> pieces;                      // keyed by smallest id: deterministic order
-        for (int id : ids) pieces[root(id)].push_back(id);
-        for (auto& pc : pieces) {
-            vector<int>& m = pc.second;
-            sort(m.begin(), m.end());
-            vector<Rect> C;
-            Rect bb{1e300, 1e300, -1e300, -1e300};
-            for (int id : m) {
-                C.push_back(segs[id].box);
-                Rect g = segs[id].box.expanded(G.H);
-                bb.x1 = min(bb.x1, g.x1); bb.y1 = min(bb.y1, g.y1); bb.x2 = max(bb.x2, g.x2); bb.y2 = max(bb.y2, g.y2);
+        map<int, vector<int>> piecesByRoot;                      // keyed by smallest id: deterministic order
+        for (int shapeId : shapeIds) piecesByRoot[findRoot(shapeId)].push_back(shapeId);
+        for (auto& piece : piecesByRoot) {
+            vector<int>& memberIds = piece.second;
+            sort(memberIds.begin(), memberIds.end());
+            vector<Rect> pieceRects;
+            Rect grownBounds{1e300, 1e300, -1e300, -1e300};
+            for (int shapeId : memberIds) {
+                pieceRects.push_back(shapes[shapeId].box);
+                Rect grown = shapes[shapeId].box.expanded(model.heightAboveSubstrate);
+                grownBounds.xMin = min(grownBounds.xMin, grown.xMin); grownBounds.yMin = min(grownBounds.yMin, grown.yMin); grownBounds.xMax = max(grownBounds.xMax, grown.xMax); grownBounds.yMax = max(grownBounds.yMax, grown.yMax);
             }
-            for (int id : m) own[id] = 1;
+            for (int shapeId : memberIds) inCurrentPiece[shapeId] = 1;
             vector<Rect> others, below, above;
-            gather(l, bb, &own, others);
-            for (int id : m) own[id] = 0;
-            for (int lb = 0; lb < l; ++lb) gather(lb, bb, nullptr, below);
-            if (l + 1 < nL) gather(l + 1, bb, nullptr, above);
-            G3Feat f = g3Features(C, others, below, above, G.H, G.minSp, T.ds);
-            double iso = G.cA * f.A + G.cS * f.P + G.cC * f.K;
-            double S = g3S(G, f), v = iso * S;
-            int net = segs[m[0]].net;
-            if (net >= 0 && net < nNets) out[net] += v;
-            if (stats) { ++gG3.pieces; gG3.total += v; gG3.sumIso += iso; }
-            if (dbg && stats)
+            gatherMetal(layerIdx, grownBounds, &inCurrentPiece, others);
+            for (int shapeId : memberIds) inCurrentPiece[shapeId] = 0;
+            for (int belowLayer = 0; belowLayer < layerIdx; ++belowLayer) gatherMetal(belowLayer, grownBounds, nullptr, below);
+            if (layerIdx + 1 < layerCount) gatherMetal(layerIdx + 1, grownBounds, nullptr, above);
+            PieceFeatures feats = pieceFeatures(pieceRects, others, below, above, model.heightAboveSubstrate, model.minSpacing, tables.outlineStep);
+            double isolatedFF = model.coefArea * feats.area + model.coefOutline * feats.outline + model.coefCorner * feats.convexCorners;
+            double shield = shieldFactor(model, feats), pieceFF = isolatedFF * shield;
+            int net = shapes[memberIds[0]].net;
+            if (net >= 0 && net < netCount) groundOfNet[net] += pieceFF;
+            if (collectStats) { ++groundStats.pieceCount; groundStats.totalFF += pieceFF; groundStats.isolatedFF += isolatedFF; }
+            if (debugEnv && collectStats)
                 fprintf(stderr, "G3DBG net %d layer %s shapes %zu area %.5f outline %.5f corners %d rs %.4f rb %.4f ra %.4f "
-                        "gap %.4f iso %.6f S %.5f -> %.6f\n", net, layers[l].name.c_str(), m.size(), f.A, f.P, f.K,
-                        f.rs, f.rb, f.ra, f.gap, iso, S, v);
+                        "gap %.4f iso %.6f S %.5f -> %.6f\n", net, layers[layerIdx].name.c_str(), memberIds.size(), feats.area, feats.outline, feats.convexCorners,
+                        feats.sameLayerCover, feats.belowCover, feats.aboveCover, feats.meanGap, isolatedFF, shield, pieceFF);
         }
     }
-    return out;
+    return groundOfNet;
 }

@@ -25,22 +25,22 @@ const double GEOM_EPS = 1e-9;  // um, tolerance for geometric comparisons
 
 // ---------------------------------------------------------------- geometry
 struct Rect {
-    double x1 = 0, y1 = 0, x2 = 0, y2 = 0;  // x1<=x2, y1<=y2, microns
-    double w() const { return x2 - x1; }
-    double h() const { return y2 - y1; }
-    Rect expanded(double d) const { return Rect{x1 - d, y1 - d, x2 + d, y2 + d}; }
+    double xMin = 0, yMin = 0, xMax = 0, yMax = 0;  // x1<=x2, y1<=y2, microns
+    double width() const { return xMax - xMin; }
+    double height() const { return yMax - yMin; }
+    Rect expanded(double margin) const { return Rect{xMin - margin, yMin - margin, xMax + margin, yMax + margin}; }
 };
 
-inline Rect normRect(double a, double b, double c, double d) {
-    return Rect{min(a, c), min(b, d), max(a, c), max(b, d)};
+inline Rect rectFromCorners(double xA, double yA, double xB, double yB) {
+    return Rect{min(xA, xB), min(yA, yB), max(xA, xB), max(yA, yB)};
 }
 
 // Closed-interval overlap (touching counts). Used by the quad tree.
-inline bool overlapsClosed(const Rect& a, const Rect& b) {
-    return a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2;
+inline bool rectsTouch(const Rect& first, const Rect& second) {
+    return first.xMin <= second.xMax && second.xMin <= first.xMax && first.yMin <= second.yMax && second.yMin <= first.yMax;
 }
 
-struct Segment {
+struct Shape {
     int id = -1;
     int net = -1;
     int layer = -1;      // index into Tech::layers
@@ -49,26 +49,26 @@ struct Segment {
 
     // The wire as the DEF describes it: a centreline plus a width. Direction is what tells us which
     // side of the rectangle is the length (current flows along it) and which is the width.
-    char dir = 'N';                              // 'H' horizontal wire, 'V' vertical wire, 'N' none (a via pad)
-    double cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;   // centreline end points (um), (cx1,cy1) is the lower/left end;
+    char direction = 'N';                              // 'H' horizontal wire, 'V' vertical wire, 'N' none (a via pad)
+    double lineStartX = 0, lineStartY = 0, lineEndX = 0, lineEndY = 0;   // centreline end points (um), (cx1,cy1) is the lower/left end;
                                                  // for a via pad both ends are the via centre
     double width = 0;                            // um, across the direction (wires only)
-    int viaInst = -1;                            // index into Design::vias for via pads, -1 for wires
+    int viaIndex = -1;                            // index into Design::vias for via pads, -1 for wires
 
-    double length() const { return fabs(cx2 - cx1) + fabs(cy2 - cy1); }  // um, along the centreline
+    double lineLength() const { return fabs(lineEndX - lineStartX) + fabs(lineEndY - lineStartY); }  // um, along the centreline
 };
 
 // ---------------------------------------------------------------- technology
 struct Layer {
     string name;
-    double zBottom = 0, thickness = 0, minSpacing = 0, defWidth = 0;  // um
-    double rsheet = 0;  // sheet resistance, ohm per square (RSHEET line in the tech file); 0 = not given
+    double zBottom = 0, thickness = 0, minSpacing = 0, defaultWidth = 0;  // um
+    double sheetResistance = 0;  // sheet resistance, ohm per square (RSHEET line in the tech file); 0 = not given
 };
 
 // Same-layer sidewall coupling per um of parallel run, as a function of edge spacing, for ONE layer.
 // A real captable comes from a field solver. Rows are (spacing, fF/um), spacing strictly ascending.
 // A layer's table is either width-independent (WIDTH ANY: one curve per state) or has a width axis (one curve
-// per state and width, see capCurveAt / capPairState).
+// per state and width, see couplingAtWidth / pairCouplingForState).
 //
 // Lookup rules (at()):
 //   spacing inside [first, last] row : interpolate linearly in log-log space. Coupling falls roughly as
@@ -77,49 +77,49 @@ struct Layer {
 //   spacing above the last row       : 0 (no coupling; the last row acts as a cutoff, like HALO)
 //   spacing below the first row      : clamp to the first row's value, with one warning
 //   a row value of 0                 : that segment falls back to linear interpolation (log of 0 is undefined)
-struct CapCurve {
+struct CouplingCurve {
     string layerName;
-    vector<double> s;  // spacings (um), strictly ascending
-    vector<double> c;  // coupling per um of run (fF/um), >= 0
-    mutable bool warnedLow = false;
+    vector<double> spacings;  // spacings (um), strictly ascending
+    vector<double> couplingPerUm;  // coupling per um of run (fF/um), >= 0
+    mutable bool warnedBelowFirstRow = false;
 
-    bool empty() const { return s.empty(); }
+    bool empty() const { return spacings.empty(); }
 
-    double at(double spacing) const {
-        if (spacing > s.back() * (1 + 1e-9)) return 0.0;
-        if (spacing <= s.front()) {
-            if (spacing < s.front() * (1 - 1e-9) && !warnedLow) {
-                warnedLow = true;
+    double valueAt(double spacing) const {
+        if (spacing > spacings.back() * (1 + 1e-9)) return 0.0;
+        if (spacing <= spacings.front()) {
+            if (spacing < spacings.front() * (1 - 1e-9) && !warnedBelowFirstRow) {
+                warnedBelowFirstRow = true;
                 fprintf(stderr,
                         "warning: layer %s: spacing %.4f um is below the table's first row (%.4f um); "
                         "clamping to that row (shown once)\n",
-                        layerName.c_str(), spacing, s.front());
+                        layerName.c_str(), spacing, spacings.front());
             }
-            return c.front();
+            return couplingPerUm.front();
         }
-        size_t hi = (size_t)(upper_bound(s.begin(), s.end(), spacing) - s.begin());  // first row with s > spacing
-        if (hi >= s.size()) return c.back();                                        // spacing == last row
-        size_t lo = hi - 1;
-        if (c[lo] > 0 && c[hi] > 0) {
-            double u = (log(spacing) - log(s[lo])) / (log(s[hi]) - log(s[lo]));
-            return exp(log(c[lo]) + u * (log(c[hi]) - log(c[lo])));
+        size_t upperRow = (size_t)(upper_bound(spacings.begin(), spacings.end(), spacing) - spacings.begin());  // first row with s > spacing
+        if (upperRow >= spacings.size()) return couplingPerUm.back();                                        // spacing == last row
+        size_t lowerRow = upperRow - 1;
+        if (couplingPerUm[lowerRow] > 0 && couplingPerUm[upperRow] > 0) {
+            double fraction = (log(spacing) - log(spacings[lowerRow])) / (log(spacings[upperRow]) - log(spacings[lowerRow]));
+            return exp(log(couplingPerUm[lowerRow]) + fraction * (log(couplingPerUm[upperRow]) - log(couplingPerUm[lowerRow])));
         }
-        double u = (spacing - s[lo]) / (s[hi] - s[lo]);
-        return c[lo] + u * (c[hi] - c[lo]);
+        double fraction = (spacing - spacings[lowerRow]) / (spacings[upperRow] - spacings[lowerRow]);
+        return couplingPerUm[lowerRow] + fraction * (couplingPerUm[upperRow] - couplingPerUm[lowerRow]);
     }
 };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Captable v1 (study_v1 results): the coupling of a pair depends on what is on the NEAREST layer below and the
 // NEAREST layer above (layers further away changed it by <= 1.4%).  Four vertical states, each its own curve:
-enum CapEnv { ENV_NONE = 0, ENV_BELOW = 1, ENV_ABOVE = 2, ENV_BOTH = 3 };
-inline const char* capEnvName(int e) {
-    static const char* n[4] = {"NONE", "BELOW", "ABOVE", "BOTH"};
-    return (e >= 0 && e < 4) ? n[e] : "?";
+enum VerticalEnv { ENV_NONE = 0, ENV_BELOW = 1, ENV_ABOVE = 2, ENV_BOTH = 3 };
+inline const char* verticalEnvName(int env) {
+    static const char* names[4] = {"NONE", "BELOW", "ABOVE", "BOTH"};
+    return (env >= 0 && env < 4) ? names[env] : "?";
 }
-inline int capEnvFromName(const string& s) {
-    for (int e = 0; e < 4; ++e)
-        if (s == capEnvName(e)) return e;
+inline int verticalEnvFromName(const string& name) {
+    for (int env = 0; env < 4; ++env)
+        if (name == verticalEnvName(env)) return env;
     return -1;
 }
 
@@ -129,58 +129,58 @@ inline int capEnvFromName(const string& s) {
 // Rows (density, f), density in [0,1] strictly ascending, f in [0,1]; linear interpolation, clamped at the ends.
 // No DENSITY block = present/absent only: f = 1 for any density > 0, 0 for none.
 struct DensityCurve {
-    vector<double> d, f;
-    bool empty() const { return d.empty(); }
-    double at(double x) const {
-        if (x <= 0) return 0.0;
-        if (d.empty()) return 1.0;
-        if (x <= d.front()) return f.front();
-        if (x >= d.back()) return f.back();
-        size_t hi = (size_t)(upper_bound(d.begin(), d.end(), x) - d.begin()), lo = hi - 1;
-        return f[lo] + (x - d[lo]) / (d[hi] - d[lo]) * (f[hi] - f[lo]);
+    vector<double> densities, factors;
+    bool empty() const { return densities.empty(); }
+    double factorAt(double density) const {
+        if (density <= 0) return 0.0;
+        if (densities.empty()) return 1.0;
+        if (density <= densities.front()) return factors.front();
+        if (density >= densities.back()) return factors.back();
+        size_t upperRow = (size_t)(upper_bound(densities.begin(), densities.end(), density) - densities.begin()), lowerRow = upperRow - 1;
+        return factors[lowerRow] + (density - densities[lowerRow]) / (densities[upperRow] - densities[lowerRow]) * (factors[upperRow] - factors[lowerRow]);
     }
 };
 
 // BLOCKTABLE: the fraction of the unblocked coupling (same spacing, same vertical state) that survives when a
 // same-layer wire of width bw sits between the pair.  Full grid spacing x blocker width; bilinear interpolation,
 // clamped to the grid at the edges.  Blocker position is not an axis (study_v1: <= 1.5% effect).
-struct BlockTable {
-    vector<double> s, w;  // grid axes, ascending
-    vector<double> frac;  // frac[i * w.size() + j] at (s[i], w[j])
-    bool empty() const { return frac.empty(); }
-    double at(double sp, double bw) const {
-        auto axis = [](const vector<double>& a, double x, size_t& lo, double& u) {
-            if (a.size() == 1 || x <= a.front()) { lo = 0; u = 0; return; }
-            if (x >= a.back()) { lo = a.size() - 2; u = 1; return; }
-            size_t hi = (size_t)(upper_bound(a.begin(), a.end(), x) - a.begin());
-            lo = hi - 1; u = (x - a[lo]) / (a[hi] - a[lo]);
+struct BlockerTable {
+    vector<double> spacings, blockerWidths;  // grid axes, ascending
+    vector<double> survivingFraction;  // frac[i * w.size() + j] at (s[i], w[j])
+    bool empty() const { return survivingFraction.empty(); }
+    double fractionAt(double spacing, double blockerWidth) const {
+        auto findCell = [](const vector<double>& axisValues, double value, size_t& lowerIdx, double& fractionOut) {
+            if (axisValues.size() == 1 || value <= axisValues.front()) { lowerIdx = 0; fractionOut = 0; return; }
+            if (value >= axisValues.back()) { lowerIdx = axisValues.size() - 2; fractionOut = 1; return; }
+            size_t upperIdx = (size_t)(upper_bound(axisValues.begin(), axisValues.end(), value) - axisValues.begin());
+            lowerIdx = upperIdx - 1; fractionOut = (value - axisValues[lowerIdx]) / (axisValues[upperIdx] - axisValues[lowerIdx]);
         };
-        size_t i, j; double u, v;
-        axis(s, sp, i, u); axis(w, bw, j, v);
-        size_t W = w.size();
-        auto F = [&](size_t a, size_t b) { return frac[min(a, s.size() - 1) * W + min(b, W - 1)]; };
-        return (1 - u) * (1 - v) * F(i, j) + u * (1 - v) * F(i + 1, j) + (1 - u) * v * F(i, j + 1) + u * v * F(i + 1, j + 1);
+        size_t spacingCell, widthCell; double spacingFraction, widthFraction;
+        findCell(spacings, spacing, spacingCell, spacingFraction); findCell(blockerWidths, blockerWidth, widthCell, widthFraction);
+        size_t widthCount = blockerWidths.size();
+        auto gridValue = [&](size_t spacingIdx, size_t widthIdx) { return survivingFraction[min(spacingIdx, spacings.size() - 1) * widthCount + min(widthIdx, widthCount - 1)]; };
+        return (1 - spacingFraction) * (1 - widthFraction) * gridValue(spacingCell, widthCell) + spacingFraction * (1 - widthFraction) * gridValue(spacingCell + 1, widthCell) + (1 - spacingFraction) * widthFraction * gridValue(spacingCell, widthCell + 1) + spacingFraction * widthFraction * gridValue(spacingCell + 1, widthCell + 1);
     }
 };
 
 // Everything the v1 captable holds for one layer.
-struct LayerCapTables {
-    CapCurve env[4];            // unblocked coupling curve per vertical state (WIDTH ANY)
-    map<double, CapCurve> envW[4];  // width axis: curve per (state, wire width); empty for WIDTH ANY tables
+struct LayerCapEnvTables {
+    CouplingCurve curveByState[4];            // unblocked coupling curve per vertical state (WIDTH ANY)
+    map<double, CouplingCurve> curvesByWidth[4];  // width axis: curve per (state, wire width); empty for WIDTH ANY tables
     int widthMode = -1;         // -1 = no CAPTABLE yet, 0 = WIDTH ANY, 1 = numeric widths
-    bool hasEnv[4] = {false, false, false, false};
-    bool legacy = false;        // the layer's table had no ENV tag: one curve used for every state
-    DensityCurve dens[2];       // [0] = nearest layer below, [1] = nearest layer above
-    BlockTable blk[4];          // per vertical state
+    bool hasState[4] = {false, false, false, false};
+    bool untaggedTable = false;        // the layer's table had no ENV tag: one curve used for every state
+    DensityCurve densityCurve[2];       // [0] = nearest layer below, [1] = nearest layer above
+    BlockerTable blockerTable[4];          // per vertical state
     // A missing state falls back to the closest one present: BOTH -> BELOW -> ABOVE -> NONE, ABOVE/BELOW -> NONE.
-    int resolve(int e) const {
-        if (hasEnv[e]) return e;
-        if (e == ENV_BOTH) return hasEnv[ENV_BELOW] ? ENV_BELOW : (hasEnv[ENV_ABOVE] ? ENV_ABOVE : ENV_NONE);
+    int presentState(int state) const {
+        if (hasState[state]) return state;
+        if (state == ENV_BOTH) return hasState[ENV_BELOW] ? ENV_BELOW : (hasState[ENV_ABOVE] ? ENV_ABOVE : ENV_NONE);
         return ENV_NONE;
     }
-    int resolveBlk(int e) const {
-        if (!blk[e].empty()) return e;
-        if (e == ENV_BOTH) return !blk[ENV_BELOW].empty() ? ENV_BELOW : (!blk[ENV_ABOVE].empty() ? ENV_ABOVE : ENV_NONE);
+    int presentBlockerState(int state) const {
+        if (!blockerTable[state].empty()) return state;
+        if (state == ENV_BOTH) return !blockerTable[ENV_BELOW].empty() ? ENV_BELOW : (!blockerTable[ENV_ABOVE].empty() ? ENV_ABOVE : ENV_NONE);
         return ENV_NONE;
     }
 };
@@ -188,105 +188,105 @@ struct LayerCapTables {
 // Weights of the four vertical states for metal densities below / above (0 = nothing, 1 = solid).  With one side
 // empty this is exactly the study's formula c = c_none - f * (c_none - c_solid); with both sides partly filled it
 // blends the four corners bilinearly (an assumption, not measured yet).
-inline void capEnvWeights(const LayerCapTables& L, double denBelow, double denAbove, double w[4]) {
-    double fb = L.dens[0].at(denBelow), fa = L.dens[1].at(denAbove);
-    w[ENV_NONE] = (1 - fb) * (1 - fa); w[ENV_BELOW] = fb * (1 - fa);
-    w[ENV_ABOVE] = (1 - fb) * fa;      w[ENV_BOTH] = fb * fa;
+inline void verticalStateWeights(const LayerCapEnvTables& tables, double densityBelow, double densityAbove, double weights[4]) {
+    double factorBelow = tables.densityCurve[0].factorAt(densityBelow), factorAbove = tables.densityCurve[1].factorAt(densityAbove);
+    weights[ENV_NONE] = (1 - factorBelow) * (1 - factorAbove); weights[ENV_BELOW] = factorBelow * (1 - factorAbove);
+    weights[ENV_ABOVE] = (1 - factorBelow) * factorAbove;      weights[ENV_BOTH] = factorBelow * factorAbove;
 }
 
 // Coupling per um of ONE vertical state e (already resolved) at spacing s for a wire of width w.
 // Width axis: interpolated linearly in log(width) between the two nearest table widths, clamped at the ends
 // (width study: <= 0.45% off between grid widths; linear in width was up to 1.4% off).
-inline double capCurveAt(const LayerCapTables& L, int e, double s, double w) {
-    const map<double, CapCurve>& m = L.envW[e];
-    if (m.empty()) return L.env[e].at(s);
-    if (m.size() == 1 || w <= m.begin()->first) return m.begin()->second.at(s);
-    if (w >= m.rbegin()->first) return m.rbegin()->second.at(s);
-    auto hi = m.upper_bound(w);
-    auto lo = prev(hi);
-    double u = log(w / lo->first) / log(hi->first / lo->first);
-    double a = lo->second.at(s), b = hi->second.at(s);
-    return a + u * (b - a);
+inline double couplingAtWidth(const LayerCapEnvTables& tables, int state, double spacing, double width) {
+    const map<double, CouplingCurve>& curves = tables.curvesByWidth[state];
+    if (curves.empty()) return tables.curveByState[state].valueAt(spacing);
+    if (curves.size() == 1 || width <= curves.begin()->first) return curves.begin()->second.valueAt(spacing);
+    if (width >= curves.rbegin()->first) return curves.rbegin()->second.valueAt(spacing);
+    auto upperWidth = curves.upper_bound(width);
+    auto lowerWidth = prev(upperWidth);
+    double fraction = log(width / lowerWidth->first) / log(upperWidth->first / lowerWidth->first);
+    double lowerValue = lowerWidth->second.valueAt(spacing), upperValue = upperWidth->second.valueAt(spacing);
+    return lowerValue + fraction * (upperValue - lowerValue);
 }
 // A facing pair of widths wA, wB (each = the wire's extent across the gap): geometric mean of the two wires'
 // own-width values (width study: 0.52% mean / 1.98% worst over 64 unequal pairs; the average width was up to 11%
 // off).  WIDTH ANY tables: the one curve, unchanged.
-inline double capPairState(const LayerCapTables& L, int e, double s, double wA, double wB) {
-    if (L.envW[e].empty()) return L.env[e].at(s);
-    double a = capCurveAt(L, e, s, wA), b = capCurveAt(L, e, s, wB);
-    return sqrt(a * b);
+inline double pairCouplingForState(const LayerCapEnvTables& tables, int state, double spacing, double widthA, double widthB) {
+    if (tables.curvesByWidth[state].empty()) return tables.curveByState[state].valueAt(spacing);
+    double valueA = couplingAtWidth(tables, state, spacing, widthA), valueB = couplingAtWidth(tables, state, spacing, widthB);
+    return sqrt(valueA * valueB);
 }
 
 struct Tech {
     vector<Layer> layers;  // sorted bottom -> top by zBottom
-    double epsR = 3.9;
-    double fringe = 1.0;
+    double epsilonR = 3.9;
+    double fringeFactor = 1.0;
     double halo = 1.0;
-    bool mergeFragments = true;  // MERGE_FRAGMENTS ON|OFF: merge fragmented same-net wires after parsing
-    double minRun = 0;     // um; facing runs shorter than this get no cuts of their own (MIN_RUN); 0 = off
-    double maxSegLen = 0;  // um; if > 0, wires are cut so no resistor is longer than this (MAX_SEG_LEN)
-    bool useTable = false;    // COUPLING_MODEL TABLE: same-layer coupling comes from `curves`, not the formula
+    bool mergeFragmentsOn = true;  // MERGE_FRAGMENTS ON|OFF: merge fragmented same-net wires after parsing
+    double minRunLength = 0;     // um; facing runs shorter than this get no cuts of their own (MIN_RUN); 0 = off
+    double maxResistorLength = 0;  // um; if > 0, wires are cut so no resistor is longer than this (MAX_SEG_LEN)
+    bool useCaptable = false;    // COUPLING_MODEL TABLE: same-layer coupling comes from `curves`, not the formula
     bool capEnvOn = false;    // CAP_ENV ON: sidewall C from the v1 captable (vertical state, density, blockers)
     double densityWindow = 1.0;  // DENSITY_WINDOW (um): length of the windows the layer density is measured over
     string captableFile;      // CAPTABLE_FILE (path as written in tech.cfg)
-    vector<CapCurve> curves;  // one per layer index; an empty curve means "no table for this layer"
+    vector<CouplingCurve> captableCurves;  // one per layer index; an empty curve means "no table for this layer"
                               // (= the ENV NONE curve, or the untagged curve; width tables: the narrowest width's
-                              // NONE curve -- only used for checks, extraction goes through capCouplingNone)
-    vector<LayerCapTables> capEnv;  // v1 captable per layer: curves per vertical state, density, blocker tables
-    map<string, double> cutR; // ohm per cut, by cut-layer name (CUT_R lines); a via's R = cutR / number of cuts
-    bool interOn = false;     // INTERLAYER ON: adjacent-layer coupling from the FastCap2 inter-layer table
+                              // NONE curve -- only used for checks, extraction goes through sameLayerCouplingPerUm)
+    vector<LayerCapEnvTables> capEnvTables;  // v1 captable per layer: curves per vertical state, density, blocker tables
+    map<string, double> viaCutResistance; // ohm per cut, by cut-layer name (CUT_R lines); a via's R = viaCutResistance / number of cuts
+    bool interlayerOn = false;     // INTERLAYER ON: adjacent-layer coupling from the FastCap2 inter-layer table
     string interlayerFile;    // INTERLAYER_FILE (as written); interlayerPath = resolved against the tech file's folder
     string interlayerPath;
-    bool armOn = false;       // INTERLAYER_ARM ON: crossing arm factors (needs INTERLAYER ON)
-    bool dedupOn = false;     // INTERLAYER_DEDUP ON: one crossing value per spot (needs INTERLAYER ON)
+    bool crossingArmOn = false;       // INTERLAYER_ARM ON: crossing arm factors (needs INTERLAYER ON)
+    bool crossingDedupOn = false;     // INTERLAYER_DEDUP ON: one crossing value per spot (needs INTERLAYER ON)
     bool groundOn = false;    // GROUND ON: capacitance to the substrate, model v3 (GROUND_V3_FILE, shape-based)
     string groundV3File, groundV3Path;
     bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
-    string armFile, armPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
-    bool endOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
-    string endFile, endPath;  // SAMELAYER_END_FILE, resolved like INTERLAYER_FILE
-    bool endEnvOn = false;    // SAMELAYER_END_ENV ON: v2, the ends' surroundings (ENDINLINE / ENDFAR in the end table)
-    bool endCapEnvLocal = true;  // SAMELAYER_END_CAPENV LOCAL|NONE: with CAP_ENV ON, the ends use CAP_ENV's per-um value
+    string crossingArmFile, crossingArmPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
+    bool stretchEndsOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
+    string stretchEndFile, stretchEndPath;  // SAMELAYER_END_FILE, resolved like INTERLAYER_FILE
+    bool stretchEndEnvOn = false;    // SAMELAYER_END_ENV ON: v2, the ends' surroundings (ENDINLINE / ENDFAR in the end table)
+    bool stretchEndUsesLocalCapEnv = true;  // SAMELAYER_END_CAPENV LOCAL|NONE: with CAP_ENV ON, the ends use CAP_ENV's per-um value
                                  // at each end (LOCAL) or the unshielded one (NONE)
 
-    int layerIndex(const string& n) const {
-        for (size_t i = 0; i < layers.size(); ++i)
-            if (layers[i].name == n) return (int)i;
+    int layerIndex(const string& layerName) const {
+        for (size_t idx = 0; idx < layers.size(); ++idx)
+            if (layers[idx].name == layerName) return (int)idx;
         return -1;
     }
-    double eps() const { return EPS0_FF_PER_UM * epsR; }
+    double permittivity() const { return EPS0_FF_PER_UM * epsilonR; }
     // Vertical dielectric gap between layer lo and lo+1
-    double gapAbove(int lo) const {
-        return layers[lo + 1].zBottom - (layers[lo].zBottom + layers[lo].thickness);
+    double verticalGapAbove(int lowerLayer) const {
+        return layers[lowerLayer + 1].zBottom - (layers[lowerLayer].zBottom + layers[lowerLayer].thickness);
     }
 };
 
 // CAP_ENV OFF table lookup: the NONE curve (WIDTH ANY: exactly t.curves, as before).
-inline double capCouplingNone(const Tech& t, int layer, double spacing, double wA, double wB) {
-    if (layer >= (int)t.capEnv.size() || t.capEnv[layer].envW[ENV_NONE].empty()) return t.curves[layer].at(spacing);
-    return capPairState(t.capEnv[layer], ENV_NONE, spacing, wA, wB);
+inline double sameLayerCouplingPerUm(const Tech& tech, int layer, double spacing, double widthA, double widthB) {
+    if (layer >= (int)tech.capEnvTables.size() || tech.capEnvTables[layer].curvesByWidth[ENV_NONE].empty()) return tech.captableCurves[layer].valueAt(spacing);
+    return pairCouplingForState(tech.capEnvTables[layer], ENV_NONE, spacing, widthA, widthB);
 }
 // CAP_ENV ON lookup.  denBelow / denAbove: metal density (0..1) of the nearest layer below / above over the pair;
 // wA, wB: the two wires' widths across the gap (only used by width tables).
-inline double capCouplingEnv(const Tech& t, int layer, double spacing, double denBelow, double denAbove,
-                             double wA = 0, double wB = 0) {
-    const LayerCapTables& L = t.capEnv[layer];
-    double w[4]; capEnvWeights(L, denBelow, denAbove, w);
-    double c = 0;
-    for (int e = 0; e < 4; ++e)
-        if (w[e] > 0) c += w[e] * capPairState(L, L.resolve(e), spacing, wA, wB);
-    return c;
+inline double capEnvCouplingPerUm(const Tech& tech, int layer, double spacing, double densityBelow, double densityAbove,
+                             double widthA = 0, double widthB = 0) {
+    const LayerCapEnvTables& tables = tech.capEnvTables[layer];
+    double stateWeights[4]; verticalStateWeights(tables, densityBelow, densityAbove, stateWeights);
+    double couplingPerUm = 0;
+    for (int state = 0; state < 4; ++state)
+        if (stateWeights[state] > 0) couplingPerUm += stateWeights[state] * pairCouplingForState(tables, tables.presentState(state), spacing, widthA, widthB);
+    return couplingPerUm;
 }
 // Fraction of the unblocked coupling that survives a same-layer blocker of width bw.  No BLOCKTABLE for the layer
 // at all = 0, i.e. today's behaviour (a blocked stretch couples nothing).
-inline double capBlockedFraction(const Tech& t, int layer, double spacing, double bw, double denBelow, double denAbove) {
-    const LayerCapTables& L = t.capEnv[layer];
-    if (L.blk[ENV_NONE].empty()) return 0.0;
-    double w[4]; capEnvWeights(L, denBelow, denAbove, w);
-    double f = 0;
-    for (int e = 0; e < 4; ++e)
-        if (w[e] > 0) f += w[e] * L.blk[L.resolveBlk(e)].at(spacing, bw);
-    return f;
+inline double capEnvBlockedFraction(const Tech& tech, int layer, double spacing, double blockerWidth, double densityBelow, double densityAbove) {
+    const LayerCapEnvTables& tables = tech.capEnvTables[layer];
+    if (tables.blockerTable[ENV_NONE].empty()) return 0.0;
+    double stateWeights[4]; verticalStateWeights(tables, densityBelow, densityAbove, stateWeights);
+    double fraction = 0;
+    for (int state = 0; state < 4; ++state)
+        if (stateWeights[state] > 0) fraction += stateWeights[state] * tables.blockerTable[tables.presentBlockerState(state)].fractionAt(spacing, blockerWidth);
+    return fraction;
 }
 
 // captable.cfg format (whitespace separated, '#' starts a comment):
@@ -311,209 +311,209 @@ inline double capBlockedFraction(const Tech& t, int layer, double spacing, doubl
 // A third column in the rows is rejected.
 // A CAPTABLE without ENV is the old format: that one curve is used for every vertical state, and the layer may
 // then have no ENV-tagged CAPTABLE. A layer with ENV-tagged tables must have ENV NONE (it is also what t.curves
-// holds, i.e. what extraction uses today); missing states fall back as in LayerCapTables::resolve.
-inline bool loadCapTables(const string& path, Tech& t) {
-    ifstream f(path);
-    if (!f) {
+// holds, i.e. what extraction uses today); missing states fall back as in LayerCapEnvTables::presentState.
+inline bool loadCaptable(const string& path, Tech& tech) {
+    ifstream file(path);
+    if (!file) {
         fprintf(stderr, "error: cannot open captable file '%s'\n", path.c_str());
         return false;
     }
-    if (!t.interlayerFile.empty()) {   // relative to the tech file's folder, like the captable
-        t.interlayerPath = t.interlayerFile;
-        size_t sl = path.find_last_of("/\\");
-        if (t.interlayerPath[0] != '/' && sl != string::npos) t.interlayerPath = path.substr(0, sl + 1) + t.interlayerPath;
+    if (!tech.interlayerFile.empty()) {   // relative to the tech file's folder, like the captable
+        tech.interlayerPath = tech.interlayerFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.interlayerPath[0] != '/' && lastSlash != string::npos) tech.interlayerPath = path.substr(0, lastSlash + 1) + tech.interlayerPath;
     }
-    if (!t.groundV3File.empty()) {
-        t.groundV3Path = t.groundV3File;
-        size_t sl = path.find_last_of("/\\");
-        if (t.groundV3Path[0] != '/' && sl != string::npos) t.groundV3Path = path.substr(0, sl + 1) + t.groundV3Path;
+    if (!tech.groundV3File.empty()) {
+        tech.groundV3Path = tech.groundV3File;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.groundV3Path[0] != '/' && lastSlash != string::npos) tech.groundV3Path = path.substr(0, lastSlash + 1) + tech.groundV3Path;
     }
-    if (!t.armFile.empty()) {
-        t.armPath = t.armFile;
-        size_t sl = path.find_last_of("/\\");
-        if (t.armPath[0] != '/' && sl != string::npos) t.armPath = path.substr(0, sl + 1) + t.armPath;
+    if (!tech.crossingArmFile.empty()) {
+        tech.crossingArmPath = tech.crossingArmFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.crossingArmPath[0] != '/' && lastSlash != string::npos) tech.crossingArmPath = path.substr(0, lastSlash + 1) + tech.crossingArmPath;
     }
-    if (!t.endFile.empty()) {
-        t.endPath = t.endFile;
-        size_t sl = path.find_last_of("/\\");
-        if (t.endPath[0] != '/' && sl != string::npos) t.endPath = path.substr(0, sl + 1) + t.endPath;
+    if (!tech.stretchEndFile.empty()) {
+        tech.stretchEndPath = tech.stretchEndFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.stretchEndPath[0] != '/' && lastSlash != string::npos) tech.stretchEndPath = path.substr(0, lastSlash + 1) + tech.stretchEndPath;
     }
-    t.curves.assign(t.layers.size(), CapCurve());
-    t.capEnv.assign(t.layers.size(), LayerCapTables());
+    tech.captableCurves.assign(tech.layers.size(), CouplingCurve());
+    tech.capEnvTables.assign(tech.layers.size(), LayerCapEnvTables());
     string line;
-    int lineNo = 0;
-    enum Mode { NONE_OPEN, CURVE, DENS, BLOCK } mode = NONE_OPEN;
-    CapCurve* cur = nullptr;
-    DensityCurve* dcur = nullptr;
-    BlockTable* bcur = nullptr;
-    vector<array<double, 3>> brows;   // rows of the BLOCKTABLE being read
+    int lineNumber = 0;
+    enum Mode { NONE_OPEN, CURVE, DENS, BLOCK } openBlock = NONE_OPEN;
+    CouplingCurve* curve = nullptr;
+    DensityCurve* curDensity = nullptr;
+    BlockerTable* curBlocker = nullptr;
+    vector<array<double, 3>> blockerRows;   // rows of the BLOCKTABLE being read
     string blockName;                 // for messages, e.g. "met1 ENV BELOW"
-    int curLayer = -1, curEnv = -1;
-    bool curAny = true;
-    set<string> seen;
-    auto fail = [&](const string& msg) {
-        fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNo, msg.c_str());
+    int curLayer = -1, curState = -1;
+    bool curWidthAny = true;
+    set<string> seenBlocks;
+    auto fail = [&](const string& message) {
+        fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNumber, message.c_str());
         return false;
     };
-    auto layerOf = [&](const string& lname, int& li) {
-        li = t.layerIndex(lname);
-        return li >= 0;
+    auto findLayer = [&](const string& layerName, int& layerIdxOut) {
+        layerIdxOut = tech.layerIndex(layerName);
+        return layerIdxOut >= 0;
     };
-    while (getline(f, line)) {
-        ++lineNo;
-        size_t h = line.find('#');
-        if (h != string::npos) line.erase(h);
-        istringstream ss(line);
-        string kw;
-        if (!(ss >> kw)) continue;
-        if (kw == "CAPTABLE" || kw == "DENSITY" || kw == "BLOCKTABLE") {
-            if (mode != NONE_OPEN) return fail(kw + " found before END of the previous block (" + blockName + ")");
-            string lname;
-            if (!(ss >> lname)) return fail("expected a layer name after " + kw);
-            int li;
-            if (!layerOf(lname, li)) return fail("unknown layer '" + lname + "' (not in the tech file)");
-            LayerCapTables& L = t.capEnv[li];
-            if (kw == "CAPTABLE") {
-                string wkw, wval, ekw, eval;
-                if (!(ss >> wkw >> wval) || wkw != "WIDTH") return fail("expected: CAPTABLE <layer> WIDTH ANY|<width> [ENV <state>]");
-                bool any = (wval == "ANY");
-                double wid = 0;
-                if (!any) {
-                    char* endp = nullptr;
-                    wid = strtod(wval.c_str(), &endp);
-                    if (endp == wval.c_str() || *endp != 0 || !(wid > 0))
-                        return fail("WIDTH must be ANY or a width in um > 0, got '" + wval + "'");
+    while (getline(file, line)) {
+        ++lineNumber;
+        size_t commentStart = line.find('#');
+        if (commentStart != string::npos) line.erase(commentStart);
+        istringstream lineStream(line);
+        string keyword;
+        if (!(lineStream >> keyword)) continue;
+        if (keyword == "CAPTABLE" || keyword == "DENSITY" || keyword == "BLOCKTABLE") {
+            if (openBlock != NONE_OPEN) return fail(keyword + " found before END of the previous block (" + blockName + ")");
+            string layerName;
+            if (!(lineStream >> layerName)) return fail("expected a layer name after " + keyword);
+            int layerIdx;
+            if (!findLayer(layerName, layerIdx)) return fail("unknown layer '" + layerName + "' (not in the tech file)");
+            LayerCapEnvTables& tables = tech.capEnvTables[layerIdx];
+            if (keyword == "CAPTABLE") {
+                string widthKeyword, widthValue, envKeyword, envValue;
+                if (!(lineStream >> widthKeyword >> widthValue) || widthKeyword != "WIDTH") return fail("expected: CAPTABLE <layer> WIDTH ANY|<width> [ENV <state>]");
+                bool widthAny = (widthValue == "ANY");
+                double width = 0;
+                if (!widthAny) {
+                    char* parseEnd = nullptr;
+                    width = strtod(widthValue.c_str(), &parseEnd);
+                    if (parseEnd == widthValue.c_str() || *parseEnd != 0 || !(width > 0))
+                        return fail("WIDTH must be ANY or a width in um > 0, got '" + widthValue + "'");
                 }
-                if (L.widthMode >= 0 && L.widthMode != (any ? 0 : 1))
-                    return fail("layer '" + lname + "' mixes WIDTH ANY and numeric widths");
-                L.widthMode = any ? 0 : 1;
-                int e = -1;
-                if (ss >> ekw) {
-                    if (ekw != "ENV" || !(ss >> eval)) return fail("expected: CAPTABLE <layer> WIDTH <w> ENV NONE|BELOW|ABOVE|BOTH");
-                    e = capEnvFromName(eval);
-                    if (e < 0) return fail("unknown ENV '" + eval + "' (NONE, BELOW, ABOVE or BOTH)");
+                if (tables.widthMode >= 0 && tables.widthMode != (widthAny ? 0 : 1))
+                    return fail("layer '" + layerName + "' mixes WIDTH ANY and numeric widths");
+                tables.widthMode = widthAny ? 0 : 1;
+                int state = -1;
+                if (lineStream >> envKeyword) {
+                    if (envKeyword != "ENV" || !(lineStream >> envValue)) return fail("expected: CAPTABLE <layer> WIDTH <w> ENV NONE|BELOW|ABOVE|BOTH");
+                    state = verticalEnvFromName(envValue);
+                    if (state < 0) return fail("unknown ENV '" + envValue + "' (NONE, BELOW, ABOVE or BOTH)");
                 }
-                string wtag = any ? "" : " WIDTH " + wval;
-                bool anyTagged = L.hasEnv[1] || L.hasEnv[2] || L.hasEnv[3] || (L.hasEnv[0] && !L.legacy);
-                if (e < 0) {   // old format: one curve (per width) for every state
-                    if (anyTagged) return fail("layer '" + lname + "' mixes a CAPTABLE without ENV and ENV-tagged ones");
-                    if (any ? L.legacy : L.envW[ENV_NONE].count(wid) > 0)
-                        return fail("second CAPTABLE for layer '" + lname + "'" + wtag);
-                    L.legacy = true; L.hasEnv[ENV_NONE] = true; e = ENV_NONE;
-                    blockName = lname + wtag;
+                string widthTag = widthAny ? "" : " WIDTH " + widthValue;
+                bool hasTaggedTables = tables.hasState[1] || tables.hasState[2] || tables.hasState[3] || (tables.hasState[0] && !tables.untaggedTable);
+                if (state < 0) {   // old format: one curve (per width) for every state
+                    if (hasTaggedTables) return fail("layer '" + layerName + "' mixes a CAPTABLE without ENV and ENV-tagged ones");
+                    if (widthAny ? tables.untaggedTable : tables.curvesByWidth[ENV_NONE].count(width) > 0)
+                        return fail("second CAPTABLE for layer '" + layerName + "'" + widthTag);
+                    tables.untaggedTable = true; tables.hasState[ENV_NONE] = true; state = ENV_NONE;
+                    blockName = layerName + widthTag;
                 } else {
-                    if (L.legacy) return fail("layer '" + lname + "' mixes a CAPTABLE without ENV and ENV-tagged ones");
-                    if (any ? L.hasEnv[e] : L.envW[e].count(wid) > 0)
-                        return fail("second CAPTABLE for layer '" + lname + "'" + wtag + " ENV " + capEnvName(e));
-                    L.hasEnv[e] = true;
-                    blockName = lname + wtag + " ENV " + capEnvName(e);
+                    if (tables.untaggedTable) return fail("layer '" + layerName + "' mixes a CAPTABLE without ENV and ENV-tagged ones");
+                    if (widthAny ? tables.hasState[state] : tables.curvesByWidth[state].count(width) > 0)
+                        return fail("second CAPTABLE for layer '" + layerName + "'" + widthTag + " ENV " + verticalEnvName(state));
+                    tables.hasState[state] = true;
+                    blockName = layerName + widthTag + " ENV " + verticalEnvName(state);
                 }
-                cur = any ? &L.env[e] : &L.envW[e][wid];
-                cur->layerName = lname;
-                curLayer = li; curEnv = e; curAny = any; mode = CURVE;
-            } else if (kw == "DENSITY") {
-                string dir;
-                if (!(ss >> dir) || (dir != "BELOW" && dir != "ABOVE")) return fail("expected: DENSITY <layer> BELOW|ABOVE");
-                int k = dir == "BELOW" ? 0 : 1;
-                if (!seen.insert("DENSITY " + lname + " " + dir).second) return fail("second DENSITY " + lname + " " + dir);
-                dcur = &L.dens[k]; blockName = "DENSITY " + lname + " " + dir; mode = DENS;
+                curve = widthAny ? &tables.curveByState[state] : &tables.curvesByWidth[state][width];
+                curve->layerName = layerName;
+                curLayer = layerIdx; curState = state; curWidthAny = widthAny; openBlock = CURVE;
+            } else if (keyword == "DENSITY") {
+                string side;
+                if (!(lineStream >> side) || (side != "BELOW" && side != "ABOVE")) return fail("expected: DENSITY <layer> BELOW|ABOVE");
+                int sideIdx = side == "BELOW" ? 0 : 1;
+                if (!seenBlocks.insert("DENSITY " + layerName + " " + side).second) return fail("second DENSITY " + layerName + " " + side);
+                curDensity = &tables.densityCurve[sideIdx]; blockName = "DENSITY " + layerName + " " + side; openBlock = DENS;
             } else {
-                string ekw, eval;
-                if (!(ss >> ekw >> eval) || ekw != "ENV") return fail("expected: BLOCKTABLE <layer> ENV NONE|BELOW|ABOVE|BOTH");
-                int e = capEnvFromName(eval);
-                if (e < 0) return fail("unknown ENV '" + eval + "' (NONE, BELOW, ABOVE or BOTH)");
-                if (!L.blk[e].empty() || !seen.insert("BLOCK " + lname + " " + eval).second)
-                    return fail("second BLOCKTABLE " + lname + " ENV " + eval);
-                bcur = &L.blk[e]; brows.clear(); blockName = "BLOCKTABLE " + lname + " ENV " + eval; mode = BLOCK;
+                string envKeyword, envValue;
+                if (!(lineStream >> envKeyword >> envValue) || envKeyword != "ENV") return fail("expected: BLOCKTABLE <layer> ENV NONE|BELOW|ABOVE|BOTH");
+                int state = verticalEnvFromName(envValue);
+                if (state < 0) return fail("unknown ENV '" + envValue + "' (NONE, BELOW, ABOVE or BOTH)");
+                if (!tables.blockerTable[state].empty() || !seenBlocks.insert("BLOCK " + layerName + " " + envValue).second)
+                    return fail("second BLOCKTABLE " + layerName + " ENV " + envValue);
+                curBlocker = &tables.blockerTable[state]; blockerRows.clear(); blockName = "BLOCKTABLE " + layerName + " ENV " + envValue; openBlock = BLOCK;
             }
-        } else if (kw == "END") {
-            if (mode == NONE_OPEN) return fail("END without CAPTABLE");
-            if (mode == CURVE) {
-                if (cur->s.size() < 2) return fail("table for '" + blockName + "' needs at least 2 rows");
-                if (curEnv == ENV_NONE && curAny) t.curves[curLayer] = *cur;   // what extraction uses
-            } else if (mode == DENS) {
-                if (dcur->d.size() < 2) return fail(blockName + " needs at least 2 rows");
+        } else if (keyword == "END") {
+            if (openBlock == NONE_OPEN) return fail("END without CAPTABLE");
+            if (openBlock == CURVE) {
+                if (curve->spacings.size() < 2) return fail("table for '" + blockName + "' needs at least 2 rows");
+                if (curState == ENV_NONE && curWidthAny) tech.captableCurves[curLayer] = *curve;   // what extraction uses
+            } else if (openBlock == DENS) {
+                if (curDensity->densities.size() < 2) return fail(blockName + " needs at least 2 rows");
             } else {   // BLOCK: rows must form a full spacing x width grid
-                if (brows.empty()) return fail(blockName + " has no rows");
-                vector<double> S, W;
-                for (auto& r : brows) { S.push_back(r[0]); W.push_back(r[1]); }
-                auto uniq = [](vector<double>& v) {
-                    sort(v.begin(), v.end());
-                    vector<double> o;
-                    for (double x : v) if (o.empty() || fabs(x - o.back()) > 1e-9) o.push_back(x);
-                    v = o;
+                if (blockerRows.empty()) return fail(blockName + " has no rows");
+                vector<double> spacings, widths;
+                for (auto& row : blockerRows) { spacings.push_back(row[0]); widths.push_back(row[1]); }
+                auto sortUnique = [](vector<double>& values) {
+                    sort(values.begin(), values.end());
+                    vector<double> unique;
+                    for (double value : values) if (unique.empty() || fabs(value - unique.back()) > 1e-9) unique.push_back(value);
+                    values = unique;
                 };
-                uniq(S); uniq(W);
-                if (S.size() * W.size() != brows.size())
-                    return fail(blockName + ": rows do not form a full grid (" + to_string(S.size()) + " spacings x " +
-                                to_string(W.size()) + " widths needs " + to_string(S.size() * W.size()) +
-                                " rows, got " + to_string(brows.size()) + ")");
-                bcur->s = S; bcur->w = W; bcur->frac.assign(S.size() * W.size(), -1);
-                for (auto& r : brows) {
-                    size_t i = (size_t)(lower_bound(S.begin(), S.end(), r[0] - 1e-9) - S.begin());
-                    size_t j = (size_t)(lower_bound(W.begin(), W.end(), r[1] - 1e-9) - W.begin());
-                    double& slot = bcur->frac[i * W.size() + j];
-                    if (slot >= 0) return fail(blockName + ": spacing " + to_string(r[0]) + " width " + to_string(r[1]) + " given twice");
-                    slot = r[2];
+                sortUnique(spacings); sortUnique(widths);
+                if (spacings.size() * widths.size() != blockerRows.size())
+                    return fail(blockName + ": rows do not form a full grid (" + to_string(spacings.size()) + " spacings x " +
+                                to_string(widths.size()) + " widths needs " + to_string(spacings.size() * widths.size()) +
+                                " rows, got " + to_string(blockerRows.size()) + ")");
+                curBlocker->spacings = spacings; curBlocker->blockerWidths = widths; curBlocker->survivingFraction.assign(spacings.size() * widths.size(), -1);
+                for (auto& row : blockerRows) {
+                    size_t spacingIdx = (size_t)(lower_bound(spacings.begin(), spacings.end(), row[0] - 1e-9) - spacings.begin());
+                    size_t widthIdx = (size_t)(lower_bound(widths.begin(), widths.end(), row[1] - 1e-9) - widths.begin());
+                    double& slot = curBlocker->survivingFraction[spacingIdx * widths.size() + widthIdx];
+                    if (slot >= 0) return fail(blockName + ": spacing " + to_string(row[0]) + " width " + to_string(row[1]) + " given twice");
+                    slot = row[2];
                 }
             }
-            mode = NONE_OPEN; cur = nullptr; dcur = nullptr; bcur = nullptr;
+            openBlock = NONE_OPEN; curve = nullptr; curDensity = nullptr; curBlocker = nullptr;
         } else {
-            if (mode == NONE_OPEN) return fail("data row outside a CAPTABLE block");
-            istringstream rs(line);
+            if (openBlock == NONE_OPEN) return fail("data row outside a CAPTABLE block");
+            istringstream rowStream(line);
             string extra;
-            if (mode == CURVE) {
-                double sp, cv;
-                if (!(rs >> sp >> cv)) return fail("expected a row: <spacing_um> <coupling_fF_per_um>");
-                if (rs >> extra) return fail("unexpected third column (a row is <spacing_um> <coupling_fF_per_um>)");
-                if (!(sp > 0)) return fail("spacing must be > 0");
-                if (!(cv >= 0)) return fail("coupling must be >= 0");
-                if (!cur->s.empty() && !(sp > cur->s.back()))
+            if (openBlock == CURVE) {
+                double spacing, coupling;
+                if (!(rowStream >> spacing >> coupling)) return fail("expected a row: <spacing_um> <coupling_fF_per_um>");
+                if (rowStream >> extra) return fail("unexpected third column (a row is <spacing_um> <coupling_fF_per_um>)");
+                if (!(spacing > 0)) return fail("spacing must be > 0");
+                if (!(coupling >= 0)) return fail("coupling must be >= 0");
+                if (!curve->spacings.empty() && !(spacing > curve->spacings.back()))
                     return fail("spacing must be strictly increasing within a table");
-                cur->s.push_back(sp);
-                cur->c.push_back(cv);
-            } else if (mode == DENS) {
-                double d, fv;
-                if (!(rs >> d >> fv) || (rs >> extra)) return fail("expected a row: <density 0..1> <f 0..1>");
-                if (!(d >= 0 && d <= 1)) return fail("density must be in [0, 1]");
-                if (!(fv >= 0 && fv <= 1)) return fail("f must be in [0, 1]");
-                if (!dcur->d.empty() && !(d > dcur->d.back())) return fail("density must be strictly increasing");
-                dcur->d.push_back(d); dcur->f.push_back(fv);
+                curve->spacings.push_back(spacing);
+                curve->couplingPerUm.push_back(coupling);
+            } else if (openBlock == DENS) {
+                double density, factor;
+                if (!(rowStream >> density >> factor) || (rowStream >> extra)) return fail("expected a row: <density 0..1> <f 0..1>");
+                if (!(density >= 0 && density <= 1)) return fail("density must be in [0, 1]");
+                if (!(factor >= 0 && factor <= 1)) return fail("f must be in [0, 1]");
+                if (!curDensity->densities.empty() && !(density > curDensity->densities.back())) return fail("density must be strictly increasing");
+                curDensity->densities.push_back(density); curDensity->factors.push_back(factor);
             } else {
-                double sp, bw, fr;
-                if (!(rs >> sp >> bw >> fr) || (rs >> extra))
+                double spacing, blockerWidth, fraction;
+                if (!(rowStream >> spacing >> blockerWidth >> fraction) || (rowStream >> extra))
                     return fail("expected a row: <spacing_um> <blocker_width_um> <fraction 0..1>");
-                if (!(sp > 0) || !(bw > 0)) return fail("spacing and blocker width must be > 0");
-                if (!(fr >= 0 && fr <= 1)) return fail("fraction must be in [0, 1]");
-                brows.push_back({sp, bw, fr});
+                if (!(spacing > 0) || !(blockerWidth > 0)) return fail("spacing and blocker width must be > 0");
+                if (!(fraction >= 0 && fraction <= 1)) return fail("fraction must be in [0, 1]");
+                blockerRows.push_back({spacing, blockerWidth, fraction});
             }
         }
     }
-    if (mode != NONE_OPEN) return fail("missing END for " + blockName);
-    for (size_t i = 0; i < t.layers.size(); ++i) {
-        const LayerCapTables& L = t.capEnv[i];
-        bool anyEnv = L.hasEnv[1] || L.hasEnv[2] || L.hasEnv[3];
-        if (anyEnv && !L.hasEnv[ENV_NONE]) {
-            fprintf(stderr, "error: %s: layer %s has ENV-tagged CAPTABLEs but no ENV NONE\n", path.c_str(), t.layers[i].name.c_str());
+    if (openBlock != NONE_OPEN) return fail("missing END for " + blockName);
+    for (size_t layerIdx = 0; layerIdx < tech.layers.size(); ++layerIdx) {
+        const LayerCapEnvTables& tables = tech.capEnvTables[layerIdx];
+        bool hasNonNoneState = tables.hasState[1] || tables.hasState[2] || tables.hasState[3];
+        if (hasNonNoneState && !tables.hasState[ENV_NONE]) {
+            fprintf(stderr, "error: %s: layer %s has ENV-tagged CAPTABLEs but no ENV NONE\n", path.c_str(), tech.layers[layerIdx].name.c_str());
             return false;
         }
-        if (L.widthMode == 1) {   // width axis: every state present has the same widths as ENV NONE
-            for (int e = 1; e < 4; ++e) {
-                if (!L.hasEnv[e]) continue;
-                bool same = L.envW[e].size() == L.envW[ENV_NONE].size();
-                for (auto it = L.envW[e].begin(), jt = L.envW[ENV_NONE].begin(); same && it != L.envW[e].end(); ++it, ++jt)
-                    same = fabs(it->first - jt->first) < 1e-12;
+        if (tables.widthMode == 1) {   // width axis: every state present has the same widths as ENV NONE
+            for (int state = 1; state < 4; ++state) {
+                if (!tables.hasState[state]) continue;
+                bool same = tables.curvesByWidth[state].size() == tables.curvesByWidth[ENV_NONE].size();
+                for (auto itState = tables.curvesByWidth[state].begin(), itNone = tables.curvesByWidth[ENV_NONE].begin(); same && itState != tables.curvesByWidth[state].end(); ++itState, ++itNone)
+                    same = fabs(itState->first - itNone->first) < 1e-12;
                 if (!same) {
                     fprintf(stderr, "error: %s: layer %s ENV %s has different widths than its ENV NONE\n", path.c_str(),
-                            t.layers[i].name.c_str(), capEnvName(e));
+                            tech.layers[layerIdx].name.c_str(), verticalEnvName(state));
                     return false;
                 }
             }
-            t.curves[i] = L.envW[ENV_NONE].begin()->second;   // narrowest width: used by the checks only
+            tech.captableCurves[layerIdx] = tables.curvesByWidth[ENV_NONE].begin()->second;   // narrowest width: used by the checks only
         }
-        bool anyBlk = !L.blk[1].empty() || !L.blk[2].empty() || !L.blk[3].empty();
-        if (anyBlk && L.blk[ENV_NONE].empty()) {
-            fprintf(stderr, "error: %s: layer %s has BLOCKTABLEs but no BLOCKTABLE ENV NONE\n", path.c_str(), t.layers[i].name.c_str());
+        bool hasTaggedBlockers = !tables.blockerTable[1].empty() || !tables.blockerTable[2].empty() || !tables.blockerTable[3].empty();
+        if (hasTaggedBlockers && tables.blockerTable[ENV_NONE].empty()) {
+            fprintf(stderr, "error: %s: layer %s has BLOCKTABLEs but no BLOCKTABLE ENV NONE\n", path.c_str(), tech.layers[layerIdx].name.c_str());
             return false;
         }
     }
@@ -522,268 +522,215 @@ inline bool loadCapTables(const string& path, Tech& t) {
 
 // COUPLING_MODEL TABLE needs a table on every layer. Called after the tech file is read, and again if
 // the model is switched on the command line.
-inline bool checkCouplingModel(const Tech& t) {
-    if (!t.useTable) return true;
-    if (t.captableFile.empty()) {
+inline bool checkCaptableCoversLayers(const Tech& tech) {
+    if (!tech.useCaptable) return true;
+    if (tech.captableFile.empty()) {
         fprintf(stderr, "error: COUPLING_MODEL TABLE needs a CAPTABLE_FILE line in the tech file\n");
         return false;
     }
-    for (size_t i = 0; i < t.layers.size(); ++i) {
-        if (i >= t.curves.size() || t.curves[i].empty()) {
+    for (size_t layerIdx = 0; layerIdx < tech.layers.size(); ++layerIdx) {
+        if (layerIdx >= tech.captableCurves.size() || tech.captableCurves[layerIdx].empty()) {
             fprintf(stderr, "error: COUPLING_MODEL TABLE but layer '%s' has no CAPTABLE in '%s'\n",
-                    t.layers[i].name.c_str(), t.captableFile.c_str());
+                    tech.layers[layerIdx].name.c_str(), tech.captableFile.c_str());
             return false;
         }
-        if (t.curves[i].s.back() < t.halo)
+        if (tech.captableCurves[layerIdx].spacings.back() < tech.halo)
             fprintf(stderr,
                     "note: layer %s table ends at %.3f um, below HALO %.3f um: pairs in between get no coupling\n",
-                    t.layers[i].name.c_str(), t.curves[i].s.back(), t.halo);
+                    tech.layers[layerIdx].name.c_str(), tech.captableCurves[layerIdx].spacings.back(), tech.halo);
     }
     return true;
 }
 
-inline bool loadTech(const string& path, Tech& t) {
-    ifstream f(path);
-    if (!f) {
+inline string upperCase(string text) {
+    for (char& letter : text) letter = (char)toupper((unsigned char)letter);
+    return text;
+}
+
+// The tech-file keywords that are a plain ON / OFF switch, and the Tech setting each one sets (nullptr: not one).
+inline bool Tech::*onOffKeywordFlag(const string& keyword) {
+    static const map<string, bool Tech::*> FLAGS = {
+        {"MERGE_FRAGMENTS", &Tech::mergeFragmentsOn},
+        {"CAP_ENV", &Tech::capEnvOn},
+        {"SAMELAYER_END_ENV", &Tech::stretchEndEnvOn},
+        {"SAMELAYER_END", &Tech::stretchEndsOn},
+        {"GROUND", &Tech::groundOn},
+        {"INTERLAYER_DEDUP", &Tech::crossingDedupOn},
+        {"INTERLAYER_ARM", &Tech::crossingArmOn},
+        {"INTERLAYER", &Tech::interlayerOn},
+        {"GROUND_MIRROR", &Tech::groundMirror},
+    };
+    auto found = FLAGS.find(keyword);
+    return found == FLAGS.end() ? nullptr : found->second;
+}
+
+inline bool loadTech(const string& path, Tech& tech) {
+    ifstream file(path);
+    if (!file) {
         fprintf(stderr, "error: cannot open tech file '%s'\n", path.c_str());
         return false;
     }
     string line;
-    vector<pair<string, double>> rsheetLines;
-    while (getline(f, line)) {
-        size_t h = line.find('#');
-        if (h != string::npos) line.erase(h);
-        istringstream ss(line);
-        string kw;
-        if (!(ss >> kw)) continue;
-        if (kw == "LAYER") {
-            Layer L;
-            if (!(ss >> L.name >> L.zBottom >> L.thickness >> L.minSpacing >> L.defWidth)) {
+    vector<pair<string, double>> sheetResistanceLines;
+    while (getline(file, line)) {
+        size_t commentStart = line.find('#');
+        if (commentStart != string::npos) line.erase(commentStart);
+        istringstream lineStream(line);
+        string keyword;
+        if (!(lineStream >> keyword)) continue;
+        if (bool Tech::*flag = onOffKeywordFlag(keyword)) {   // the ON / OFF switches
+            string value;
+            lineStream >> value;
+            value = upperCase(value);
+            if (value != "ON" && value != "OFF") {
+                fprintf(stderr, "error: bad %s line (expected ON or OFF): %s\n", keyword.c_str(), line.c_str());
+                return false;
+            }
+            tech.*flag = value == "ON";
+        } else if (keyword == "LAYER") {
+            Layer layerEntry;
+            if (!(lineStream >> layerEntry.name >> layerEntry.zBottom >> layerEntry.thickness >> layerEntry.minSpacing >> layerEntry.defaultWidth)) {
                 fprintf(stderr, "error: bad LAYER line: %s\n", line.c_str());
                 return false;
             }
-            t.layers.push_back(L);
-        } else if (kw == "EPS_R") {
-            ss >> t.epsR;
-        } else if (kw == "FRINGE_FACTOR") {
-            ss >> t.fringe;
-        } else if (kw == "HALO") {
-            ss >> t.halo;
-        } else if (kw == "MERGE_FRAGMENTS") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.mergeFragments = true;
-            else if (v == "OFF") t.mergeFragments = false;
-            else {
-                fprintf(stderr, "error: bad MERGE_FRAGMENTS line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "MIN_RUN") {
-            if (!(ss >> t.minRun) || !(t.minRun >= 0)) {
+            tech.layers.push_back(layerEntry);
+        } else if (keyword == "EPS_R") {
+            lineStream >> tech.epsilonR;
+        } else if (keyword == "FRINGE_FACTOR") {
+            lineStream >> tech.fringeFactor;
+        } else if (keyword == "HALO") {
+            lineStream >> tech.halo;
+        } else if (keyword == "MIN_RUN") {
+            if (!(lineStream >> tech.minRunLength) || !(tech.minRunLength >= 0)) {
                 fprintf(stderr, "error: bad MIN_RUN line (expected a length in um, 0 = off): %s\n", line.c_str());
                 return false;
             }
-        } else if (kw == "CAP_ENV") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.capEnvOn = true;
-            else if (v == "OFF") t.capEnvOn = false;
-            else {
-                fprintf(stderr, "error: bad CAP_ENV line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "DENSITY_WINDOW") {
-            if (!(ss >> t.densityWindow) || !(t.densityWindow > 0)) {
+        } else if (keyword == "DENSITY_WINDOW") {
+            if (!(lineStream >> tech.densityWindow) || !(tech.densityWindow > 0)) {
                 fprintf(stderr, "error: bad DENSITY_WINDOW line (expected a length in um > 0): %s\n", line.c_str());
                 return false;
             }
-        } else if (kw == "MAX_SEG_LEN") {
-            if (!(ss >> t.maxSegLen) || t.maxSegLen < 0) {
+        } else if (keyword == "MAX_SEG_LEN") {
+            if (!(lineStream >> tech.maxResistorLength) || tech.maxResistorLength < 0) {
                 fprintf(stderr, "error: bad MAX_SEG_LEN line (expected a length in um, 0 = off): %s\n", line.c_str());
                 return false;
             }
-        } else if (kw == "COUPLING_MODEL") {
-            string m;
-            ss >> m;
-            if (m == "TABLE") t.useTable = true;
-            else if (m == "ANALYTIC") t.useTable = false;
+        } else if (keyword == "COUPLING_MODEL") {
+            string model;
+            lineStream >> model;
+            if (model == "TABLE") tech.useCaptable = true;
+            else if (model == "ANALYTIC") tech.useCaptable = false;
             else {
-                fprintf(stderr, "error: COUPLING_MODEL must be ANALYTIC or TABLE, got '%s'\n", m.c_str());
+                fprintf(stderr, "error: COUPLING_MODEL must be ANALYTIC or TABLE, got '%s'\n", model.c_str());
                 return false;
             }
-        } else if (kw == "CAPTABLE_FILE") {
-            ss >> t.captableFile;
-        } else if (kw == "INTERLAYER_FILE") {
-            ss >> t.interlayerFile;
-        } else if (kw == "INTERLAYER_ARM_FILE") {
-            ss >> t.armFile;
-        } else if (kw == "SAMELAYER_END_FILE") {
-            ss >> t.endFile;
-        } else if (kw == "SAMELAYER_END_ENV") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.endEnvOn = true;
-            else if (v == "OFF") t.endEnvOn = false;
-            else {
-                fprintf(stderr, "error: bad SAMELAYER_END_ENV line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "SAMELAYER_END") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.endOn = true;
-            else if (v == "OFF") t.endOn = false;
-            else {
-                fprintf(stderr, "error: bad SAMELAYER_END line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "GROUND_FILE") {
+        } else if (keyword == "CAPTABLE_FILE") {
+            lineStream >> tech.captableFile;
+        } else if (keyword == "INTERLAYER_FILE") {
+            lineStream >> tech.interlayerFile;
+        } else if (keyword == "INTERLAYER_ARM_FILE") {
+            lineStream >> tech.crossingArmFile;
+        } else if (keyword == "SAMELAYER_END_FILE") {
+            lineStream >> tech.stretchEndFile;
+        } else if (keyword == "GROUND_FILE") {
             fprintf(stderr, "error: GROUND_FILE (ground model v1) was removed -- v1 is shelved; use GROUND_V3_FILE\n");
             return false;
-        } else if (kw == "SAMELAYER_END_CAPENV") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "LOCAL" || v == "NONE") t.endCapEnvLocal = v == "LOCAL";
+        } else if (keyword == "SAMELAYER_END_CAPENV") {
+            string value;
+            lineStream >> value;
+            value = upperCase(value);
+            if (value == "LOCAL" || value == "NONE") tech.stretchEndUsesLocalCapEnv = value == "LOCAL";
             else {
                 fprintf(stderr, "error: bad SAMELAYER_END_CAPENV line (expected LOCAL or NONE): %s\n", line.c_str());
                 return false;
             }
-        } else if (kw == "GROUND_V3_FILE") {
-            ss >> t.groundV3File;
-        } else if (kw == "GROUND_MODEL" || kw == "GROUND_MIRROR") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (kw == "GROUND_MODEL" && v == "V3") {}   // v3 is the only model now; the line is allowed but not needed
-            else if (kw == "GROUND_MIRROR" && (v == "ON" || v == "OFF")) t.groundMirror = v == "ON";
-            else {
-                fprintf(stderr, "error: bad %s line (expected %s): %s\n", kw.c_str(),
-                        kw == "GROUND_MODEL" ? "V3 (v1 was removed)" : "ON or OFF", line.c_str());
+        } else if (keyword == "GROUND_V3_FILE") {
+            lineStream >> tech.groundV3File;
+        } else if (keyword == "GROUND_MODEL") {   // v3 is the only model now: the line is allowed but not needed
+            string value;
+            lineStream >> value;
+            if (upperCase(value) != "V3") {
+                fprintf(stderr, "error: bad GROUND_MODEL line (expected V3 (v1 was removed)): %s\n", line.c_str());
                 return false;
             }
-        } else if (kw == "GROUND") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.groundOn = true;
-            else if (v == "OFF") t.groundOn = false;
-            else {
-                fprintf(stderr, "error: bad GROUND line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "INTERLAYER_DEDUP") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.dedupOn = true;
-            else if (v == "OFF") t.dedupOn = false;
-            else {
-                fprintf(stderr, "error: bad INTERLAYER_DEDUP line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "INTERLAYER_ARM") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.armOn = true;
-            else if (v == "OFF") t.armOn = false;
-            else {
-                fprintf(stderr, "error: bad INTERLAYER_ARM line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "INTERLAYER") {
-            string v;
-            ss >> v;
-            for (auto& ch : v) ch = (char)toupper((unsigned char)ch);
-            if (v == "ON") t.interOn = true;
-            else if (v == "OFF") t.interOn = false;
-            else {
-                fprintf(stderr, "error: bad INTERLAYER line (expected ON or OFF): %s\n", line.c_str());
-                return false;
-            }
-        } else if (kw == "RSHEET") {
-            string ln;
-            double v;
-            if (!(ss >> ln >> v) || !(v >= 0)) {
+        } else if (keyword == "RSHEET") {
+            string layerName;
+            double value;
+            if (!(lineStream >> layerName >> value) || !(value >= 0)) {
                 fprintf(stderr, "error: bad RSHEET line (expected: RSHEET <layer> <ohm_per_square>): %s\n", line.c_str());
                 return false;
             }
-            rsheetLines.push_back({ln, v});  // applied once all layers are known
-        } else if (kw == "CUT_R") {
-            string cl;
-            double v;
-            if (!(ss >> cl >> v) || !(v >= 0)) {
+            sheetResistanceLines.push_back({layerName, value});  // applied once all layers are known
+        } else if (keyword == "CUT_R") {
+            string cutLayer;
+            double value;
+            if (!(lineStream >> cutLayer >> value) || !(value >= 0)) {
                 fprintf(stderr, "error: bad CUT_R line (expected: CUT_R <cut_layer> <ohm_per_cut>): %s\n", line.c_str());
                 return false;
             }
-            t.cutR[cl] = v;
+            tech.viaCutResistance[cutLayer] = value;
         } else {
-            fprintf(stderr, "warning: unknown tech keyword '%s'\n", kw.c_str());
+            fprintf(stderr, "warning: unknown tech keyword '%s'\n", keyword.c_str());
         }
     }
-    sort(t.layers.begin(), t.layers.end(),
-         [](const Layer& a, const Layer& b) { return a.zBottom < b.zBottom; });
-    if (t.layers.empty()) {
+    sort(tech.layers.begin(), tech.layers.end(),
+         [](const Layer& first, const Layer& second) { return first.zBottom < second.zBottom; });
+    if (tech.layers.empty()) {
         fprintf(stderr, "error: no layers in tech file\n");
         return false;
     }
-    for (auto& rl : rsheetLines) {
-        int li = t.layerIndex(rl.first);
-        if (li < 0) {
-            fprintf(stderr, "error: RSHEET for unknown layer '%s' (declare it with LAYER first)\n", rl.first.c_str());
+    for (auto& entry : sheetResistanceLines) {
+        int layerIdx = tech.layerIndex(entry.first);
+        if (layerIdx < 0) {
+            fprintf(stderr, "error: RSHEET for unknown layer '%s' (declare it with LAYER first)\n", entry.first.c_str());
             return false;
         }
-        t.layers[li].rsheet = rl.second;
+        tech.layers[layerIdx].sheetResistance = entry.second;
     }
-    t.curves.assign(t.layers.size(), CapCurve());
-    if (!t.captableFile.empty()) {
+    tech.captableCurves.assign(tech.layers.size(), CouplingCurve());
+    if (!tech.captableFile.empty()) {
         // a relative captable path is relative to the folder of the tech file
-        string tablePath = t.captableFile;
-        size_t slash = path.find_last_of("/\\");
-        if (tablePath[0] != '/' && slash != string::npos) tablePath = path.substr(0, slash + 1) + tablePath;
-        if (!loadCapTables(tablePath, t)) return false;
+        string captablePath = tech.captableFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (captablePath[0] != '/' && lastSlash != string::npos) captablePath = path.substr(0, lastSlash + 1) + captablePath;
+        if (!loadCaptable(captablePath, tech)) return false;
     }
-    return checkCouplingModel(t);
+    return checkCaptableCoversLayers(tech);
 }
 
 // ---------------------------------------------------------------- design
-// One placed via. Its metal pads are ordinary Segments (isVia = true, viaInst = this index); the cut
+// One placed via. Its metal pads are ordinary Shapes (isVia = true, viaIndex = this index); the cut
 // between them is not a conductor for coupling but it is what carries current between the two layers.
-struct ViaInst {
+struct Via {
     int id = -1;
     string name;          // name in the DEF, e.g. mcon_170_220
     int net = -1;
-    double x = 0, y = 0;  // centre (um)
+    double centerX = 0, centerY = 0;  // centre (um)
     string cutLayer;      // layer of the cut rectangles (not a routing layer); "" if the via has none
-    int nCuts = 0;        // number of cut rectangles
-    vector<int> pads;     // segment ids of the metal pads, one per routing layer the via touches
+    int cutCount = 0;        // number of cut rectangles
+    vector<int> padShapeIds;     // segment ids of the metal pads, one per routing layer the via touches
 };
 
 struct Design {
     string name;
-    double dbu = 1000;  // DEF database units per micron
-    Rect die;           // microns
+    double dbuPerMicron = 1000;  // DEF database units per micron
+    Rect dieArea;           // microns
     vector<string> netNames;
     vector<char> netIsSupply;
-    vector<Segment> segs;
-    vector<ViaInst> vias;
-    map<string, int> netIndex;
+    vector<Shape> shapes;
+    vector<Via> vias;
+    map<string, int> netIdByName;
 
-    int getNet(const string& n) {
-        auto it = netIndex.find(n);
-        if (it != netIndex.end()) return it->second;
-        int id = (int)netNames.size();
-        netNames.push_back(n);
-        string low;
-        for (char c : n) low += (char)tolower((unsigned char)c);
-        netIsSupply.push_back(low == "vdd" || low == "gnd" || low == "vss" || low == "vcc");
-        netIndex[n] = id;
-        return id;
+    int netIdFor(const string& netName) {
+        auto found = netIdByName.find(netName);
+        if (found != netIdByName.end()) return found->second;
+        int newId = (int)netNames.size();
+        netNames.push_back(netName);
+        string lowerName;
+        for (char letter : netName) lowerName += (char)tolower((unsigned char)letter);
+        netIsSupply.push_back(lowerName == "vdd" || lowerName == "gnd" || lowerName == "vss" || lowerName == "vcc");
+        netIdByName[netName] = newId;
+        return newId;
     }
 };
 
@@ -794,23 +741,23 @@ struct Design {
 // (no half-width extension), which matches the abutting fragments in the sample DEF.
 class DefParser {
 public:
-    DefParser(const Tech& t, Design& d) : tech(t), design(d) {}
+    DefParser(const Tech& techIn, Design& designOut) : tech(techIn), design(designOut) {}
 
     bool parseFile(const string& path) {
-        ifstream f(path);
-        if (!f) {
+        ifstream file(path);
+        if (!file) {
             fprintf(stderr, "error: cannot open DEF '%s'\n", path.c_str());
             return false;
         }
-        stringstream buf;
-        buf << f.rdbuf();
-        tk = tokenize(buf.str());
-        p = 0;
+        stringstream contents;
+        contents << file.rdbuf();
+        tokens = splitTokens(contents.str());
+        tokenPos = 0;
         try {
-            run();
-        } catch (const exception& e) {
-            fprintf(stderr, "error: DEF parse failed near token %zu ('%s'): %s\n", p,
-                    p < tk.size() ? tk[p].c_str() : "<eof>", e.what());
+            parseSections();
+        } catch (const exception& error) {
+            fprintf(stderr, "error: DEF parse failed near token %zu ('%s'): %s\n", tokenPos,
+                    tokenPos < tokens.size() ? tokens[tokenPos].c_str() : "<eof>", error.what());
             return false;
         }
         return true;
@@ -819,196 +766,196 @@ public:
 private:
     const Tech& tech;
     Design& design;
-    vector<string> tk;
-    size_t p = 0;
+    vector<string> tokens;
+    size_t tokenPos = 0;
 
     struct ViaShape {
         string layer;
-        Rect r;  // DBU, relative to via origin
+        Rect rect;  // DBU, relative to via origin
     };
-    map<string, vector<ViaShape>> vias;
-    set<string> warned;
+    map<string, vector<ViaShape>> viaShapesByName;
+    set<string> warnedKeys;
 
-    static vector<string> tokenize(const string& s) {
-        vector<string> t;
-        string cur;
-        auto flush = [&]() {
-            if (!cur.empty()) {
-                t.push_back(cur);
-                cur.clear();
+    static vector<string> splitTokens(const string& text) {
+        vector<string> result;
+        string current;
+        auto flushToken = [&]() {
+            if (!current.empty()) {
+                result.push_back(current);
+                current.clear();
             }
         };
-        for (size_t i = 0; i < s.size(); ++i) {
-            char c = s[i];
-            if (c == '#') {
-                flush();
-                while (i < s.size() && s[i] != '\n') ++i;
-            } else if (isspace((unsigned char)c)) {
-                flush();
-            } else if (c == '(' || c == ')' || c == ';') {
-                flush();
-                t.push_back(string(1, c));
-            } else if (c == '"') {
-                flush();
-                size_t j = i + 1;
-                string q;
-                while (j < s.size() && s[j] != '"') q += s[j++];
-                t.push_back(q);
-                i = j;
+        for (size_t charIdx = 0; charIdx < text.size(); ++charIdx) {
+            char ch = text[charIdx];
+            if (ch == '#') {
+                flushToken();
+                while (charIdx < text.size() && text[charIdx] != '\n') ++charIdx;
+            } else if (isspace((unsigned char)ch)) {
+                flushToken();
+            } else if (ch == '(' || ch == ')' || ch == ';') {
+                flushToken();
+                result.push_back(string(1, ch));
+            } else if (ch == '"') {
+                flushToken();
+                size_t quoteEnd = charIdx + 1;
+                string quoted;
+                while (quoteEnd < text.size() && text[quoteEnd] != '"') quoted += text[quoteEnd++];
+                result.push_back(quoted);
+                charIdx = quoteEnd;
             } else {
-                cur += c;
+                current += ch;
             }
         }
-        flush();
-        return t;
+        flushToken();
+        return result;
     }
 
-    void need(size_t n) {
-        if (p + n > tk.size()) throw runtime_error("unexpected end of file");
+    void requireTokens(size_t count) {
+        if (tokenPos + count > tokens.size()) throw runtime_error("unexpected end of file");
     }
 
     void warnOnce(const string& key, const string& msg) {
-        if (warned.insert(key).second) fprintf(stderr, "warning: %s\n", msg.c_str());
+        if (warnedKeys.insert(key).second) fprintf(stderr, "warning: %s\n", msg.c_str());
     }
 
     // reads "( a b )" with plain numbers (no '*'), used for RECT/DIEAREA
-    void readPair(double& a, double& b) {
-        need(4);
-        if (tk[p] != "(") throw runtime_error("expected '('");
-        a = stod(tk[p + 1]);
-        b = stod(tk[p + 2]);
-        p += 3;
-        while (p < tk.size() && tk[p] != ")") ++p;
-        ++p;
+    void readPoint(double& x, double& y) {
+        requireTokens(4);
+        if (tokens[tokenPos] != "(") throw runtime_error("expected '('");
+        x = stod(tokens[tokenPos + 1]);
+        y = stod(tokens[tokenPos + 2]);
+        tokenPos += 3;
+        while (tokenPos < tokens.size() && tokens[tokenPos] != ")") ++tokenPos;
+        ++tokenPos;
     }
 
-    void run() {
-        while (p < tk.size()) {
-            const string& t = tk[p];
-            if (t == "END" && p + 1 < tk.size() && tk[p + 1] == "DESIGN") {
+    void parseSections() {
+        while (tokenPos < tokens.size()) {
+            const string& token = tokens[tokenPos];
+            if (token == "END" && tokenPos + 1 < tokens.size() && tokens[tokenPos + 1] == "DESIGN") {
                 break;  // END DESIGN
-            } else if (t == "DESIGN") {
-                need(2);
-                design.name = tk[p + 1];
-                p += 2;
-            } else if (t == "UNITS") {
+            } else if (token == "DESIGN") {
+                requireTokens(2);
+                design.name = tokens[tokenPos + 1];
+                tokenPos += 2;
+            } else if (token == "UNITS") {
                 // UNITS DISTANCE MICRONS n ;
-                need(4);
-                design.dbu = stod(tk[p + 3]);
-                p += 4;
-            } else if (t == "DIEAREA") {
-                ++p;
-                double a, b, c, d;
-                readPair(a, b);
-                readPair(c, d);
-                design.die = normRect(a / design.dbu, b / design.dbu, c / design.dbu, d / design.dbu);
-            } else if (t == "VIAS") {
+                requireTokens(4);
+                design.dbuPerMicron = stod(tokens[tokenPos + 3]);
+                tokenPos += 4;
+            } else if (token == "DIEAREA") {
+                ++tokenPos;
+                double x1, y1, x2, y2;
+                readPoint(x1, y1);
+                readPoint(x2, y2);
+                design.dieArea = rectFromCorners(x1 / design.dbuPerMicron, y1 / design.dbuPerMicron, x2 / design.dbuPerMicron, y2 / design.dbuPerMicron);
+            } else if (token == "VIAS") {
                 parseVias();
-            } else if (t == "SPECIALNETS") {
+            } else if (token == "SPECIALNETS") {
                 parseNets(true);
-            } else if (t == "NETS") {
+            } else if (token == "NETS") {
                 parseNets(false);
             } else {
-                ++p;
+                ++tokenPos;
             }
         }
     }
 
     void parseVias() {
-        p += 3;  // VIAS n ;
-        while (p < tk.size() && tk[p] != "END") {
-            if (tk[p] == "-") {
-                need(2);
-                string name = tk[p + 1];
-                p += 2;
+        tokenPos += 3;  // VIAS n ;
+        while (tokenPos < tokens.size() && tokens[tokenPos] != "END") {
+            if (tokens[tokenPos] == "-") {
+                requireTokens(2);
+                string viaName = tokens[tokenPos + 1];
+                tokenPos += 2;
                 vector<ViaShape> shapes;
-                while (p < tk.size() && tk[p] != ";") {
-                    if (tk[p] == "RECT") {
-                        need(2);
-                        string layer = tk[p + 1];
-                        p += 2;
-                        double a, b, c, d;
-                        readPair(a, b);
-                        readPair(c, d);
-                        shapes.push_back({layer, normRect(a, b, c, d)});
+                while (tokenPos < tokens.size() && tokens[tokenPos] != ";") {
+                    if (tokens[tokenPos] == "RECT") {
+                        requireTokens(2);
+                        string layer = tokens[tokenPos + 1];
+                        tokenPos += 2;
+                        double x1, y1, x2, y2;
+                        readPoint(x1, y1);
+                        readPoint(x2, y2);
+                        shapes.push_back({layer, rectFromCorners(x1, y1, x2, y2)});
                     } else {
-                        ++p;
+                        ++tokenPos;
                     }
                 }
-                ++p;  // ';'
-                vias[name] = shapes;
+                ++tokenPos;  // ';'
+                viaShapesByName[viaName] = shapes;
             } else {
-                ++p;
+                ++tokenPos;
             }
         }
-        p += 2;  // END VIAS
+        tokenPos += 2;  // END VIAS
     }
 
-    void parseNets(bool special) {
-        p += 3;  // SECTION n ;
-        while (p < tk.size() && tk[p] != "END") {
-            if (tk[p] == "-") {
-                need(2);
-                int net = design.getNet(tk[p + 1]);
-                p += 2;
-                while (p < tk.size() && tk[p] != ";") {
-                    const string& t = tk[p];
-                    if (t == "ROUTED" || t == "NEW" || t == "FIXED" || t == "COVER" || t == "SHIELD") {
-                        ++p;
-                        parsePath(net, special);
+    void parseNets(bool isSpecialNets) {
+        tokenPos += 3;  // SECTION n ;
+        while (tokenPos < tokens.size() && tokens[tokenPos] != "END") {
+            if (tokens[tokenPos] == "-") {
+                requireTokens(2);
+                int netId = design.netIdFor(tokens[tokenPos + 1]);
+                tokenPos += 2;
+                while (tokenPos < tokens.size() && tokens[tokenPos] != ";") {
+                    const string& token = tokens[tokenPos];
+                    if (token == "ROUTED" || token == "NEW" || token == "FIXED" || token == "COVER" || token == "SHIELD") {
+                        ++tokenPos;
+                        parsePath(netId, isSpecialNets);
                     } else {
-                        ++p;
+                        ++tokenPos;
                     }
                 }
-                ++p;  // ';'
+                ++tokenPos;  // ';'
             } else {
-                ++p;
+                ++tokenPos;
             }
         }
-        p += 2;  // END <SECTION>
+        tokenPos += 2;  // END <SECTION>
     }
 
-    void parsePath(int net, bool special) {
-        need(1);
-        string layer = tk[p++];
+    void parsePath(int netId, bool isSpecialNets) {
+        requireTokens(1);
+        string layerName = tokens[tokenPos++];
         double widthDbu = -1;
-        if (special) {
-            need(1);
-            widthDbu = stod(tk[p++]);
+        if (isSpecialNets) {
+            requireTokens(1);
+            widthDbu = stod(tokens[tokenPos++]);
         }
-        int L = tech.layerIndex(layer);
-        bool havePrev = false;
-        double px = 0, py = 0;
-        while (p < tk.size()) {
-            const string& t = tk[p];
-            if (t == ";" || t == "NEW" || t == "+") break;
-            if (t == "(") {
-                need(4);
-                double x = (tk[p + 1] == "*") ? px : stod(tk[p + 1]);
-                double y = (tk[p + 2] == "*") ? py : stod(tk[p + 2]);
-                p += 3;
-                while (p < tk.size() && tk[p] != ")") ++p;  // skip optional extension value
-                ++p;
-                if (havePrev) {
-                    if (L >= 0) addWire(net, L, widthDbu, px, py, x, y);
-                    else warnOnce("layer:" + layer, "layer '" + layer + "' not in tech config; its wires are skipped");
+        int layerIdx = tech.layerIndex(layerName);
+        bool hasPrevPoint = false;
+        double prevX = 0, prevY = 0;
+        while (tokenPos < tokens.size()) {
+            const string& token = tokens[tokenPos];
+            if (token == ";" || token == "NEW" || token == "+") break;
+            if (token == "(") {
+                requireTokens(4);
+                double x = (tokens[tokenPos + 1] == "*") ? prevX : stod(tokens[tokenPos + 1]);
+                double y = (tokens[tokenPos + 2] == "*") ? prevY : stod(tokens[tokenPos + 2]);
+                tokenPos += 3;
+                while (tokenPos < tokens.size() && tokens[tokenPos] != ")") ++tokenPos;  // skip optional extension value
+                ++tokenPos;
+                if (hasPrevPoint) {
+                    if (layerIdx >= 0) addWire(netId, layerIdx, widthDbu, prevX, prevY, x, y);
+                    else warnOnce("layer:" + layerName, "layer '" + layerName + "' not in tech config; its wires are skipped");
                 }
-                px = x;
-                py = y;
-                havePrev = true;
+                prevX = x;
+                prevY = y;
+                hasPrevPoint = true;
             } else {
                 // via name after a point
-                string v = t;
-                ++p;
-                placeVia(net, v, px, py);
+                string viaName = token;
+                ++tokenPos;
+                placeVia(netId, viaName, prevX, prevY);
                 // if the path continues, subsequent wires are on the via's other routing layer
-                auto it = vias.find(v);
-                if (it != vias.end()) {
-                    for (auto& s : it->second) {
-                        int li = tech.layerIndex(s.layer);
-                        if (li >= 0 && li != L) {
-                            L = li;
-                            layer = s.layer;
+                auto viaDef = viaShapesByName.find(viaName);
+                if (viaDef != viaShapesByName.end()) {
+                    for (auto& viaShape : viaDef->second) {
+                        int otherLayerIdx = tech.layerIndex(viaShape.layer);
+                        if (otherLayerIdx >= 0 && otherLayerIdx != layerIdx) {
+                            layerIdx = otherLayerIdx;
+                            layerName = viaShape.layer;
                             break;
                         }
                     }
@@ -1017,71 +964,71 @@ private:
         }
     }
 
-    void addWire(int net, int L, double widthDbu, double x1, double y1, double x2, double y2) {
-        if (widthDbu < 0) widthDbu = tech.layers[L].defWidth * design.dbu;
-        double half = widthDbu / 2.0;
-        Rect r;
-        if (fabs(y1 - y2) < 0.5 && fabs(x1 - x2) >= 0.5) {  // horizontal
-            r = Rect{min(x1, x2), y1 - half, max(x1, x2), y1 + half};
-        } else if (fabs(x1 - x2) < 0.5 && fabs(y1 - y2) >= 0.5) {  // vertical
-            r = Rect{x1 - half, min(y1, y2), x1 + half, max(y1, y2)};
-        } else if (fabs(x1 - x2) < 0.5 && fabs(y1 - y2) < 0.5) {
+    void addWire(int netId, int layerIdx, double widthDbu, double startX, double startY, double endX, double endY) {
+        if (widthDbu < 0) widthDbu = tech.layers[layerIdx].defaultWidth * design.dbuPerMicron;
+        double halfWidth = widthDbu / 2.0;
+        Rect rect;
+        if (fabs(startY - endY) < 0.5 && fabs(startX - endX) >= 0.5) {  // horizontal
+            rect = Rect{min(startX, endX), startY - halfWidth, max(startX, endX), startY + halfWidth};
+        } else if (fabs(startX - endX) < 0.5 && fabs(startY - endY) >= 0.5) {  // vertical
+            rect = Rect{startX - halfWidth, min(startY, endY), startX + halfWidth, max(startY, endY)};
+        } else if (fabs(startX - endX) < 0.5 && fabs(startY - endY) < 0.5) {
             return;  // zero-length wire, nothing to add
         } else {
             warnOnce("nonmanhattan", "non-Manhattan wire skipped");
             return;
         }
-        bool horiz = fabs(y1 - y2) < 0.5;
-        r = Rect{r.x1 / design.dbu, r.y1 / design.dbu, r.x2 / design.dbu, r.y2 / design.dbu};
-        int id = pushSeg(net, L, false, r);
-        Segment& s = design.segs[id];
-        s.dir = horiz ? 'H' : 'V';
-        s.width = widthDbu / design.dbu;
-        s.cx1 = min(x1, x2) / design.dbu;  s.cx2 = max(x1, x2) / design.dbu;
-        s.cy1 = min(y1, y2) / design.dbu;  s.cy2 = max(y1, y2) / design.dbu;
+        bool isHorizontal = fabs(startY - endY) < 0.5;
+        rect = Rect{rect.xMin / design.dbuPerMicron, rect.yMin / design.dbuPerMicron, rect.xMax / design.dbuPerMicron, rect.yMax / design.dbuPerMicron};
+        int shapeId = addShape(netId, layerIdx, false, rect);
+        Shape& shape = design.shapes[shapeId];
+        shape.direction = isHorizontal ? 'H' : 'V';
+        shape.width = widthDbu / design.dbuPerMicron;
+        shape.lineStartX = min(startX, endX) / design.dbuPerMicron;  shape.lineEndX = max(startX, endX) / design.dbuPerMicron;
+        shape.lineStartY = min(startY, endY) / design.dbuPerMicron;  shape.lineEndY = max(startY, endY) / design.dbuPerMicron;
     }
 
-    void placeVia(int net, const string& name, double x, double y) {
-        auto it = vias.find(name);
-        if (it == vias.end()) {
-            warnOnce("via:" + name, "via '" + name + "' not defined in DEF VIAS; skipped");
+    void placeVia(int netId, const string& viaName, double x, double y) {
+        auto viaDef = viaShapesByName.find(viaName);
+        if (viaDef == viaShapesByName.end()) {
+            warnOnce("via:" + viaName, "via '" + viaName + "' not defined in DEF VIAS; skipped");
             return;
         }
-        ViaInst vi;
-        vi.id = (int)design.vias.size();
-        vi.name = name;
-        vi.net = net;
-        vi.x = x / design.dbu;
-        vi.y = y / design.dbu;
-        for (auto& s : it->second) {
-            int L = tech.layerIndex(s.layer);
-            if (L < 0) {  // a cut layer (e.g. mcon): not a conductor for coupling, but it carries current
-                if (tech.cutR.count(s.layer)) {
-                    vi.cutLayer = s.layer;
-                    vi.nCuts++;
+        Via via;
+        via.id = (int)design.vias.size();
+        via.name = viaName;
+        via.net = netId;
+        via.centerX = x / design.dbuPerMicron;
+        via.centerY = y / design.dbuPerMicron;
+        for (auto& viaShape : viaDef->second) {
+            int layerIdx = tech.layerIndex(viaShape.layer);
+            if (layerIdx < 0) {  // a cut layer (e.g. mcon): not a conductor for coupling, but it carries current
+                if (tech.viaCutResistance.count(viaShape.layer)) {
+                    via.cutLayer = viaShape.layer;
+                    via.cutCount++;
                 }
                 continue;
             }
-            Rect r{(x + s.r.x1) / design.dbu, (y + s.r.y1) / design.dbu,
-                   (x + s.r.x2) / design.dbu, (y + s.r.y2) / design.dbu};
-            int id = pushSeg(net, L, true, r);
-            Segment& sg = design.segs[id];
-            sg.viaInst = vi.id;
-            sg.cx1 = sg.cx2 = vi.x;
-            sg.cy1 = sg.cy2 = vi.y;
-            vi.pads.push_back(id);
+            Rect rect{(x + viaShape.rect.xMin) / design.dbuPerMicron, (y + viaShape.rect.yMin) / design.dbuPerMicron,
+                   (x + viaShape.rect.xMax) / design.dbuPerMicron, (y + viaShape.rect.yMax) / design.dbuPerMicron};
+            int shapeId = addShape(netId, layerIdx, true, rect);
+            Shape& pad = design.shapes[shapeId];
+            pad.viaIndex = via.id;
+            pad.lineStartX = pad.lineEndX = via.centerX;
+            pad.lineStartY = pad.lineEndY = via.centerY;
+            via.padShapeIds.push_back(shapeId);
         }
-        design.vias.push_back(vi);
+        design.vias.push_back(via);
     }
 
-    int pushSeg(int net, int L, bool isVia, const Rect& r) {
-        Segment s;
-        s.id = (int)design.segs.size();
-        s.net = net;
-        s.layer = L;
-        s.isVia = isVia;
-        s.box = r;
-        design.segs.push_back(s);
-        return s.id;
+    int addShape(int netId, int layerIdx, bool isVia, const Rect& rect) {
+        Shape shape;
+        shape.id = (int)design.shapes.size();
+        shape.net = netId;
+        shape.layer = layerIdx;
+        shape.isVia = isVia;
+        shape.box = rect;
+        design.shapes.push_back(shape);
+        return shape.id;
     }
 };
