@@ -11,7 +11,6 @@
 #include "Interlayer.cpp"     // adjacent-layer coupling from the FastCap2 table
 #include "GroundV3.cpp"       // ground (substrate) capacitance
 #include "Ends.cpp"           // extra coupling at the ends of same-layer facing stretches
-#include "FarSkip.cpp"        // sparse layouts: far rows vs the metal under / over the gap; coupling 2-3 layers apart
 #include "RCNet.cpp"          // resistor network with the coupling capacitors on it
 #include "Spef.cpp"           // cell pins on the network, ground on the nodes, SPEF output
 
@@ -259,23 +258,6 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                        const ShapeFinder& findNearby, vector<ShapePair>* records = nullptr) {
     if (shapes[idxA].net == shapes[idxB].net) return;   // a net does not couple to itself (the table path below must not either)
     if (shapes[idxA].insideOwnWire || shapes[idxB].insideOwnWire) return;   // a pad inside its own wire: its metal is the wire's
-    if (abs(shapes[idxA].layer - shapes[idxB].layer) >= 2) {   // SKIPLAYER ON: wires 2-3 layers apart, layers between empty
-        if (!tech.skipLayerOn || !skipLayerTables.loaded) return;
-        PairGeometry skipGeom;
-        double value = skipLayerCoupling(tech, shapes, findNearby, shapes[idxA], shapes[idxB], &skipGeom);
-        if (value <= 0) return;
-        Coupling skipCoupling;
-        skipCoupling.overlapFF = value;
-        NetPair netPair(min(shapes[idxA].net, shapes[idxB].net), max(shapes[idxA].net, shapes[idxB].net));
-        couplings[netPair].overlapFF += value;
-        if (records) {
-            ShapePair record;
-            record.shapeA = idxA; record.shapeB = idxB;
-            record.beforeBlocking = skipCoupling; record.coupling = skipCoupling; record.geom = skipGeom;
-            records->push_back(record);
-        }
-        return;
-    }
     PairGeometry geom;
     Coupling beforeBlocking = basicPairCoupling(tech, shapes[idxA], shapes[idxB], &geom);
     if (tech.interlayerOn && interlayerTables.loaded && abs(shapes[idxA].layer - shapes[idxB].layer) == 1) {
@@ -303,11 +285,6 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                 addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, perUmAtEnds);
             }
         } else {   // today's model: C spread evenly over the clear intervals
-            if (tech.farEnvOn && coupling.sidewallFF > 0) {   // FAR_ENV ON: far rows scaled by the metal under / over the gap
-                double factor = farEnvFactor(tech, shapes, findNearby, shapes[idxA], shapes[idxB], geom);
-                if (factor != 1.0) { ++farEnvStats.pairs; farEnvStats.beforeFF += coupling.sidewallFF; farEnvStats.scaledFF += coupling.sidewallFF * factor; }
-                coupling.sidewallFF *= factor;
-            }
             double clearTotal = 0;
             for (auto& interval : geom.clearIntervals) clearTotal += interval.second - interval.first;
             for (auto& interval : geom.clearIntervals) {
@@ -427,10 +404,6 @@ CouplingMap extractWithQuadTrees(const Tech& tech, const vector<Shape>& shapes, 
             double interlayerReach = (tech.interlayerOn && interlayerTables.loaded) ? 1.0 + 2 * GEOM_EPS : 0.0;
             trees[shape.layer + 1].query(interlayerReach > 0 ? shape.box.expanded(interlayerReach) : shape.box, [&](int otherId) { candidates.push_back(otherId); });
         }
-        if (tech.skipLayerOn && skipLayerTables.loaded)   // SKIPLAYER ON: layers 2 and 3 up, within the table's reach
-            for (int layerGap = 2; layerGap <= 3; ++layerGap)
-                if (shape.layer + layerGap < layerCount && skipLayerTables.hasPair(shape.layer, shape.layer + layerGap))
-                    trees[shape.layer + layerGap].query(shape.box.expanded(skipLayerTables.reach + GEOM_EPS), [&](int otherId) { candidates.push_back(otherId); });
         // Evaluate only after the queries above have finished: slab blocking runs its own tree
         // queries, and a tree's visit stamps are not reentrant.
         for (int otherId : candidates) {
@@ -451,7 +424,7 @@ CouplingMap extractBruteForce(const Tech& tech, const vector<Shape>& shapes) {
     };
     for (size_t idxA = 0; idxA < shapes.size(); ++idxA)
         for (size_t idxB = idxA + 1; idxB < shapes.size(); ++idxB) {
-            if (abs(shapes[idxA].layer - shapes[idxB].layer) > (tech.skipLayerOn && skipLayerTables.loaded ? 3 : 1)) continue;
+            if (abs(shapes[idxA].layer - shapes[idxB].layer) > 1) continue;
             ++bruteCandidateCount;
             evaluateShapePair(couplings, tech, shapes, (int)idxA, (int)idxB, findNearby, &pairRecords);
         }
@@ -594,7 +567,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
     "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] "
-    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off] [--far-env=on|off] [--skip-layer=on|off]\n";
+    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
 
 // The on/off options and the Tech switch each one sets.
 struct OnOffOption {
@@ -605,7 +578,7 @@ static const OnOffOption ON_OFF_OPTIONS[] = {
     {"merge", &Tech::mergeFragmentsOn},     {"cap-env", &Tech::capEnvOn},        {"interlayer", &Tech::interlayerOn},
     {"arm", &Tech::crossingArmOn},          {"dedup", &Tech::crossingDedupOn},   {"ground", &Tech::groundOn},
     {"ground-mirror", &Tech::groundMirror}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
-    {"check", &Tech::bruteCheckOn},         {"far-env", &Tech::farEnvOn},       {"skip-layer", &Tech::skipLayerOn},
+    {"check", &Tech::bruteCheckOn},
 };
 // The options that take another kind of value.
 static const char* VALUE_OPTIONS[] = {"model", "min-run", "halo", "end-capenv", "pins", "spef"};
@@ -696,13 +669,6 @@ static bool applyCommandLineOptions(const CommandLine& cmd, Tech& tech) {
 
 // Loads the tables of every model that is on, and checks that the settings fit together.
 static bool loadModelTables(Tech& tech) {
-    if (tech.skipLayerOn) {
-        if (tech.skipLayerPath.empty()) {
-            fprintf(stderr, "error: SKIPLAYER ON needs a SKIPLAYER_FILE line in the tech file\n");
-            return false;
-        }
-        if (!loadSkipLayerTables(tech.skipLayerPath, tech.layers, skipLayerTables)) return false;
-    }
     if (!tech.interlayerOn) tech.crossingDedupOn = false;   // only table crossings are checked for duplicates
     if (tech.interlayerOn) {
         if (tech.interlayerPath.empty()) {
@@ -850,12 +816,6 @@ static bool checkGroundAgainstBruteForce(const Tech& tech, const Design& design)
 
 // What each model did on this design (counts from both the tree and the brute-force run).
 static void printModelStats(const Tech& tech) {
-    if (tech.farEnvOn)
-        printf("\nFar rows and the metal under / over the gap: %ld pairs scaled, %.4f fF -> %.4f fF (tree + brute)\n",
-               farEnvStats.pairs, farEnvStats.beforeFF, farEnvStats.scaledFF);
-    if (tech.skipLayerOn)
-        printf("\nLayers 2-3 apart: %ld parallel runs %.4f fF, %ld crossings %.4f fF (tree + brute)\n",
-               skipLayerStats.parallel, skipLayerStats.parallelFF, skipLayerStats.crossings, skipLayerStats.crossingFF);
     if (tech.interlayerOn)
         printf("\nInter-layer table: %ld crossings, %ld parallel runs evaluated (tree + brute), %ld overlaps by the old formula\n",
                interlayerStats.crossings, interlayerStats.parallelRuns, interlayerStats.oldFormula);

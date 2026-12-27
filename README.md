@@ -1,9 +1,9 @@
 # SAMPEX
 
-![version](https://img.shields.io/badge/version-1.0-blue)
+![version](https://img.shields.io/badge/version-1.1-blue)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-00599C)
 ![Python](https://img.shields.io/badge/python-3.11-3776AB)
-![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-10.8%25%20mean%20error-brightgreen)
+![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-9.9%25%20mean%20error-brightgreen)
 ![speed](https://img.shields.io/badge/speed-13%20ms%20per%20window-informational)
 
 SAMPEX is a fast parasitic capacitance extractor. It reads a DEF layout and a tech file, and writes the
@@ -18,14 +18,20 @@ These are on CapBench (Sky130HD), compared against the RWCap field solver.
 
 | Nets | Windows | Mean error | Median | Within 20% |
 |---|---|---|---|---|
-| Routed nets | all 17,668 | 10.8% | 7.6% | 88% |
-| Cell nets | all 17,668 | 12.9% | 9.6% | 81% |
-| Supply nets | all 17,668 | 13.7% | 8.9% | 79% |
-| Routed nets, SAMPEX | 1,552 with OpenRCX labels | 11.6% | 8.9% | 85% |
+| Routed nets | all 17,668 | 9.9% | 7.4% | 90% |
+| Cell nets | all 17,668 | 12.5% | 9.5% | 82% |
+| Supply nets | all 17,668 | 11.5% | 7.8% | 87% |
+| Routed nets, SAMPEX | 1,552 with OpenRCX labels (15,177 nets) | 11.2% | 8.8% | 86% |
 | Routed nets, OpenRCX | same 1,552 | 38.5% | 32.3% | 34% |
 
+Since Dec 27 (v1.1) same-layer neighbours are looked for as far as each layer sits above the substrate (met1 3 µm ..
+met4 / met5 8 µm), with table rows out to that distance; before, everything stopped at 2 µm. V1 (all 2 µm) was
+routed 10.8%, cell 12.9%, supply 13.7% (`Tables/Capbench_V1/`, or `--halo=2.0`). On windows cut out of a sparse
+whole chip (caravel `user_proj_example`, checked against FastCap2) long wires went from 13.5% to 12.4% mean error.
+
 - **Speed:** about 13 ms per window, including the CAP3D-to-DEF conversion.
-- **Pair coverage:** the net pairs SAMPEX reports hold 95.9% of RWCap's total coupling.
+- **Pair coverage:** the net pairs SAMPEX reports hold 95.9% of RWCap's total coupling (V1 tables; the far rows add a
+  little: 97.8% -> 98.1% on the first 50 windows).
 
 ## Build
 
@@ -76,8 +82,6 @@ Every option overrides the matching line in the tech file for this run only.
 | `--min-run=<um>` | `MIN_RUN` | Facing stretches shorter than this get no resistor cuts of their own (RC network only). 0 = off. |
 | `--spef=<file>` | — | Also write the RC network as a SPEF file for timing tools (see SPEF output). Without it nothing changes. |
 | `--pins=<file>` | — | Pins file from the converters (`<out>.def.pins`): where each cell pin and port is, and which nets are not in the netlist. Only used with `--spef`. |
-| `--far-env=on\|off` | `FAR_ENV` | Sparse layouts: far same-layer rows (past the captable's last plain row, 2 µm on CapBench) scaled by the nearest metal 1–3 layers below and 1–2 above the gap (captable `FARENV` / `FARCOVER`, from `Far_Env_Study.py`). Off by default until validated. |
-| `--skip-layer=on\|off` | `SKIPLAYER` | Sparse layouts: coupling between wires 2–3 layers apart where the layers between are empty, parallel runs and crossings (`SKIPLAYER_FILE`, from `Skip_Layer_Study.py`). Off by default until validated. |
 | `--check=on\|off` | — | `off` skips the brute-force double checks (every shape against every other). Needed for a whole chip; the results are the same. |
 
 ## Tech file (`.cfg`)
@@ -138,20 +142,18 @@ MERGE_FRAGMENTS ON
 MIN_RUN 0.0
 ```
 
-**Sparse layouts (optional, Dec 2026)**
+**Per-layer reach and far rows**
 
 ```
-HALO met3 6                           # per-layer reach; the captable needs rows that far (far rows + RUNFACTOR)
-FAR_ENV OFF                           # far rows vs the metal under / over the gap (captable FARENV / FARCOVER)
-SKIPLAYER_FILE Skiplayer_X.cfg        # coupling 2-3 layers apart (Skip_Layer_Study.py)
-SKIPLAYER OFF
+HALO 2.0                              # the reach of a layer without its own line
+HALO met3 6                           # one layer's own reach; its captable rows must reach that far
 ```
 
-Far captable rows (past `HALO`) come with a `RUNFACTOR` block: a facing run of length L at spacing s couples
-per-µm(s) × L × f(L/s), because the per-µm value of a far row comes from long lines. The line-end term stops at the
-end table's last spacing. All of this is made by `Calibrate.py` from a stack file with `FAR_SPACINGS <layer>`,
-`FAR_LENGTHS`, per-layer `HALO` and `SKIPLAYER_PAIRS` (see `Stacks/Stack_Capbench_Far.cfg`). With none of these lines
-pex gives exactly the results it gave before.
+Captable rows past `HALO` (the far rows) come with a `RUNFACTOR` block: a facing run of length L at spacing s couples
+per-µm(s) × L × f(L/s), because a far row's per-µm value comes from long lines (two short lines are 23% low at 4 µm).
+The line-end term stops at the end table's last spacing. `Calibrate.py` makes all of this from a stack file with
+`FAR_SPACINGS <layer> ...`, `FAR_LENGTHS`, `FAR_RUNS` and per-layer `HALO` lines (see `Stacks/Stack_Capbench.cfg`).
+Without per-layer `HALO` lines and far rows pex works exactly as V1.
 
 `Tables/Tech_Capbench.cfg` is the complete file used for the CapBench results.
 
@@ -163,7 +165,7 @@ pex always reads DEF. Results depend on how much of the layout's metal is in it.
 |---|---|---|---|
 | **Full geometry, complete GDS** | Every piece of metal of a finished layout; nets found from the metal and named from its labels | `Tools/Gds_To_Def.py --gds chip.gds` | — |
 | **Full geometry, routed DEF + cell GDS** | The router's wires and vias, and inside every cell its real metal: pins, internal wiring, rails | `Tools/Gds_To_Def.py --def routed.def --cells ...` | see below |
-| **Full geometry, CAP3D** | Every piece of metal of a 3-D layout (CapBench's windows) | `Tools/Cap3d_To_Def.py` | 10.8% |
+| **Full geometry, CAP3D** | Every piece of metal of a 3-D layout (CapBench's windows) | `Tools/Cap3d_To_Def.py` | 9.9% |
 | **Post-route** | Routed DEF plus each cell's LEF view (pins and obstructions): the same input OpenRCX gets | `Tools/Lef_To_Def.py window.def tech.lef cells.lef out.def` | about 22% |
 | **Routing only** | The routed DEF as it comes from the router | No conversion | about 36% |
 
@@ -371,6 +373,9 @@ Everything else is optional. Leave it out and it is worked out from each layer's
 | `WIDTHS <layer> ...` | 1, 2, 4, 8 × minimum width |
 | `FAR_SPACINGS ...` | 0.75 × `HALO` and `HALO` |
 | `FAR_ONLY <layer> ...` | Wide-rule top layers: only their minimum spacing and `HALO` |
+| `HALO <layer> <um>` | None: every layer uses `HALO`. CapBench: met1 3, met2 4, met3 6, met4 / met5 8 µm |
+| `FAR_SPACINGS <layer> ...` | None. More far rows for one layer, out to its own `HALO` |
+| `FAR_LENGTHS <a> <b>`, `FAR_RUNS ...` | None. Rows past `HALO` from lines a × and b × the spacing long, plus the short-run factor at these run / spacing ratios (CapBench: 4 8 and 0.25 0.5 1 2) |
 | `INTERLAYER_PAIRS` | Every pair of neighbouring captable layers |
 | `END_LAYERS` | The captable layers |
 | `GROUND_LAYERS` | All but the top two layers |

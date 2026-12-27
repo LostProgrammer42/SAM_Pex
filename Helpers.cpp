@@ -230,13 +230,6 @@ struct Tech {
     double haloFor(int layer) const { return layer < (int)haloOfLayer.size() && haloOfLayer[layer] > 0 ? haloOfLayer[layer] : halo; }
     // RUNFACTOR blocks of the captable (far same-layer rows): per layer, per width, per spacing -> (run / spacing, factor)
     vector<map<double, map<double, vector<pair<double, double>>>>> runFactors;
-    // FAR_ENV ON: far rows (past the last plain row) scaled by the nearest metal under / over the gap (Far_Env_Study)
-    bool farEnvOn = false;
-    vector<array<map<int, vector<pair<double, double>>>, 2>> farEnv;   // layer -> [below, above] -> depth -> (spacing, factor)
-    vector<map<int, vector<pair<double, double>>>> farCover;            // layer -> depth below -> (cover, share)
-    // SKIPLAYER ON: coupling between layers 2-3 apart where the layers between are empty (Skip_Layer_Study)
-    bool skipLayerOn = false;
-    string skipLayerFile, skipLayerPath;
     bool mergeFragmentsOn = true;  // MERGE_FRAGMENTS ON|OFF: merge fragmented same-net wires after parsing
     double minRunLength = 0;     // um; facing runs shorter than this get no cuts of their own (MIN_RUN); 0 = off
     double maxResistorLength = 0;  // um; if > 0, wires are cut so no resistor is longer than this (MAX_SEG_LEN)
@@ -401,11 +394,6 @@ inline bool loadCaptable(const string& path, Tech& tech) {
         size_t lastSlash = path.find_last_of("/\\");
         if (tech.crossingArmPath[0] != '/' && lastSlash != string::npos) tech.crossingArmPath = path.substr(0, lastSlash + 1) + tech.crossingArmPath;
     }
-    if (!tech.skipLayerFile.empty()) {
-        tech.skipLayerPath = tech.skipLayerFile;
-        size_t lastSlash = path.find_last_of("/\\");
-        if (tech.skipLayerPath[0] != '/' && lastSlash != string::npos) tech.skipLayerPath = path.substr(0, lastSlash + 1) + tech.skipLayerPath;
-    }
     if (!tech.stretchEndFile.empty()) {
         tech.stretchEndPath = tech.stretchEndFile;
         size_t lastSlash = path.find_last_of("/\\");
@@ -414,8 +402,6 @@ inline bool loadCaptable(const string& path, Tech& tech) {
     tech.captableCurves.assign(tech.layers.size(), CouplingCurve());
     tech.capEnvTables.assign(tech.layers.size(), LayerCapEnvTables());
     tech.runFactors.assign(tech.layers.size(), {});
-    tech.farEnv.assign(tech.layers.size(), {});
-    tech.farCover.assign(tech.layers.size(), {});
     vector<pair<double, double>>* runRows = nullptr;   // the RUNFACTOR block being read (nullptr: skipped, ENV other than NONE)
     bool inRunFactor = false;
     string line;
@@ -459,26 +445,11 @@ inline bool loadCaptable(const string& path, Tech& tech) {
             inRunFactor = true; blockName = "RUNFACTOR " + layerName;
             continue;
         }
-        // FARENV <layer> SIDE BELOW|ABOVE DEPTH <d> (rows: spacing factor); FARCOVER <layer> SIDE BELOW DEPTH <d> (rows: cover share)
-        if (keyword == "FARENV" || keyword == "FARCOVER") {
-            if (openBlock != NONE_OPEN || inRunFactor) return fail(keyword + " found inside another block");
-            string layerName, sideKeyword, side, depthKeyword;
-            int depth, layerIdx;
-            if (!(lineStream >> layerName >> sideKeyword >> side >> depthKeyword >> depth) || sideKeyword != "SIDE" ||
-                (side != "BELOW" && side != "ABOVE") || depthKeyword != "DEPTH" || depth < 1)
-                return fail("expected: " + keyword + " <layer> SIDE BELOW|ABOVE DEPTH <d>");
-            if (!findLayer(layerName, layerIdx)) return fail("unknown layer '" + layerName + "' (not in the tech file)");
-            if (keyword == "FARENV") runRows = &tech.farEnv[layerIdx][side == "BELOW" ? 0 : 1][depth];
-            else runRows = side == "BELOW" ? &tech.farCover[layerIdx][depth] : nullptr;
-            if (runRows) runRows->clear();
-            inRunFactor = true; blockName = keyword + " " + layerName;
-            continue;
-        }
         if (inRunFactor) {
             if (keyword == "END") { inRunFactor = false; runRows = nullptr; continue; }
             double ratio, factor;
             istringstream rowStream(line);
-            if (!(rowStream >> ratio >> factor) || !(ratio >= 0) || !(factor >= 0)) return fail(blockName + " row: expected two numbers >= 0");
+            if (!(rowStream >> ratio >> factor) || !(ratio > 0) || !(factor > 0)) return fail("RUNFACTOR row: expected <run/spacing> <factor>");
             if (runRows) {
                 if (!runRows->empty() && ratio <= runRows->back().first) return fail("RUNFACTOR rows must have increasing run/spacing");
                 runRows->push_back({ratio, factor});
@@ -678,8 +649,6 @@ inline bool Tech::*onOffKeywordFlag(const string& keyword) {
         {"INTERLAYER_ARM", &Tech::crossingArmOn},
         {"INTERLAYER", &Tech::interlayerOn},
         {"GROUND_MIRROR", &Tech::groundMirror},
-        {"FAR_ENV", &Tech::farEnvOn},
-        {"SKIPLAYER", &Tech::skipLayerOn},
     };
     auto found = FLAGS.find(keyword);
     return found == FLAGS.end() ? nullptr : found->second;
@@ -765,8 +734,6 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.crossingArmFile;
         } else if (keyword == "SAMELAYER_END_FILE") {
             lineStream >> tech.stretchEndFile;
-        } else if (keyword == "SKIPLAYER_FILE") {
-            lineStream >> tech.skipLayerFile;
         } else if (keyword == "GROUND_FILE") {
             fprintf(stderr, "error: GROUND_FILE (ground model v1) was removed -- v1 is shelved; use GROUND_V3_FILE\n");
             return false;
