@@ -19,6 +19,8 @@ struct GroundLayerModel {
     bool loaded = false;
     double heightAboveSubstrate = 0, minSpacing = 0, coefArea = 0, coefOutline = 0, coefCorner = 0, coverageCap = 0.6, gapMin = 1.0, gapMax = 6.0;
     double shieldCoefs[14] = {0};
+    bool sqrtFeatures = false;   // FEATURES SQRT (Dec 28): sqrt of the coverages in place of the coverages, coverages in
+                                 // place of their squares (S falls steeply at low coverage on the real Sky130 stack)
 };
 
 struct GroundTables {
@@ -60,6 +62,7 @@ inline bool loadGroundModel(const string& path, const vector<Layer>& layers, Gro
         } else if (keyword == "CAPCOV") { lineStream >> current->coverageCap;
         } else if (keyword == "GAPMIN") { lineStream >> current->gapMin;
         } else if (keyword == "GAPMAX") { lineStream >> current->gapMax;
+        } else if (keyword == "FEATURES") { string kind; lineStream >> kind; if (kind != "SQRT" && kind != "LINEAR") return fail("expected: FEATURES SQRT|LINEAR"); current->sqrtFeatures = (kind == "SQRT");
         } else if (keyword == "COEF") {
             for (int idx = 0; idx < 14; ++idx) if (!(lineStream >> current->shieldCoefs[idx])) return fail("COEF needs 14 numbers");
             haveCoefs = true;
@@ -190,6 +193,11 @@ static double shieldFactor(const GroundLayerModel& model, const PieceFeatures& f
     double cappedSame = min(feats.sameLayerCover, model.coverageCap), cappedBelow = min(feats.belowCover, model.coverageCap), cappedAbove = min(feats.aboveCover, model.coverageCap);
     double logGap = log(min(model.gapMax, max(model.gapMin, feats.meanGap)));
     double terms[14] = {1, cappedSame, cappedSame * cappedSame, cappedBelow, cappedBelow * cappedBelow, cappedAbove, cappedAbove * cappedAbove, cappedSame * cappedBelow, cappedSame * cappedAbove, cappedBelow * cappedAbove, logGap, logGap * cappedSame, logGap * cappedBelow, logGap * cappedAbove};
+    if (model.sqrtFeatures) {
+        double rootSame = sqrt(cappedSame), rootBelow = sqrt(cappedBelow), rootAbove = sqrt(cappedAbove);
+        double rootTerms[14] = {1, rootSame, cappedSame, rootBelow, cappedBelow, rootAbove, cappedAbove, rootSame * rootBelow, rootSame * rootAbove, rootBelow * rootAbove, logGap, logGap * rootSame, logGap * rootBelow, logGap * rootAbove};
+        for (int idx = 0; idx < 14; ++idx) terms[idx] = rootTerms[idx];
+    }
     double exponent = 0;
     for (int idx = 0; idx < 14; ++idx) exponent += model.shieldCoefs[idx] * terms[idx];
     return min(1.0, exp(exponent));
