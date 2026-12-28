@@ -449,7 +449,7 @@ inline bool loadCaptable(const string& path, Tech& tech) {
             if (keyword == "END") { inRunFactor = false; runRows = nullptr; continue; }
             double ratio, factor;
             istringstream rowStream(line);
-            if (!(rowStream >> ratio >> factor) || !(ratio > 0) || !(factor > 0)) return fail("RUNFACTOR row: expected <run/spacing> <factor>");
+            if (!(rowStream >> ratio >> factor) || !(ratio > 0) || !(factor >= 0)) return fail("RUNFACTOR row: expected <run/spacing> <factor>, run > 0, factor >= 0");
             if (runRows) {
                 if (!runRows->empty() && ratio <= runRows->back().first) return fail("RUNFACTOR rows must have increasing run/spacing");
                 runRows->push_back({ratio, factor});
