@@ -47,7 +47,7 @@ def run_window(task):
         Gds_To_Def.convert_routed(os.path.join(d, "def", w + ".def"), a.gds_mode[0], a.gds_mode[1], a.gds_mode[2:], df)
     else:
         Cap3d_To_Def.to_def(os.path.join(d, "cap3d", w + ".cap3d"), df, w)
-    cmd = [a.pex, df, a.tech, sx, f"--cap-env={a.cap_env}"] + ([f"--interlayer={a.interlayer}"] if a.interlayer else []) + ([f"--arm={a.arm}"] if a.arm else []) + ([f"--dedup={a.dedup}"] if a.dedup else []) + ([f"--halo={a.halo}"] if a.halo else []) + ([f"--ends={a.ends}"] if a.ends else []) + ([f"--end-env={a.end_env}"] if a.end_env else []) + ([f"--ground={a.ground}"] if a.ground else []) + ([f"--ground-mirror={a.ground_mirror}"] if a.ground_mirror else []) + ([f"--end-capenv={a.end_capenv}"] if a.end_capenv else [])
+    cmd = [a.pex, df, a.tech, sx, f"--cap-env={a.cap_env}"] + ([f"--interlayer={a.interlayer}"] if a.interlayer else []) + ([f"--arm={a.arm}"] if a.arm else []) + ([f"--dedup={a.dedup}"] if a.dedup else []) + ([f"--halo={a.halo}"] if a.halo else []) + ([f"--ends={a.ends}"] if a.ends else []) + ([f"--end-env={a.end_env}"] if a.end_env else []) + ([f"--ground={a.ground}"] if a.ground else []) + ([f"--ground-mirror={a.ground_mirror}"] if a.ground_mirror else []) + ([f"--ground-uncounted={a.ground_uncounted}"] if a.ground_uncounted else []) + ([f"--end-capenv={a.end_capenv}"] if a.end_capenv else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0 or not os.path.exists(sx):
         return dict(window=w, error=(p.stderr or p.stdout)[-400:])
@@ -143,6 +143,7 @@ if __name__ == "__main__":
     ap.add_argument("--ground", default=None, choices=("on", "off"),
                     help="ground (substrate) capacitance, added to SAMPEX's totals (default: as in the tech file)")
     ap.add_argument("--ground-mirror", default=None, choices=("on", "off"), help="default: as in the tech file")
+    ap.add_argument("--ground-uncounted", default=None, choices=("on", "off"), help="GROUND_UNCOUNTED; default: as in the tech file")
     ap.add_argument("--dedup", default=None, choices=("on", "off"),
                     help="override INTERLAYER_DEDUP of the tech file (one crossing value per spot)")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
@@ -185,7 +186,7 @@ if __name__ == "__main__":
     out = []
     P = out.append
     P(f"CapBench comparison: {len(res)} windows ({len(errs)} failed), CAP_ENV {a.cap_env}, "
-      f"INTERLAYER {a.interlayer or 'as in the tech file'}, ARM {a.arm or 'as in the tech file'}, DEDUP {a.dedup or 'as in the tech file'}, HALO {a.halo or 'as in the tech file'}, ENDS {a.ends or 'as in the tech file'}, END_ENV {a.end_env or 'as in the tech file'}{', END_CAPENV ' + a.end_capenv if a.end_capenv else ''}, GROUND {a.ground or 'as in the tech file'}, tech {os.path.basename(a.tech)}")
+      f"INTERLAYER {a.interlayer or 'as in the tech file'}, ARM {a.arm or 'as in the tech file'}, DEDUP {a.dedup or 'as in the tech file'}, HALO {a.halo or 'as in the tech file'}, ENDS {a.ends or 'as in the tech file'}, END_ENV {a.end_env or 'as in the tech file'}{', END_CAPENV ' + a.end_capenv if a.end_capenv else ''}, GROUND {a.ground or 'as in the tech file'}, GROUND_UNCOUNTED {a.ground_uncounted or 'as in the tech file'}, tech {os.path.basename(a.tech)}")
     P(f"pex time per window: mean {statistics.mean(r['sec'] for r in res):.3f} s (incl. CAP3D->DEF)")
     P("\nB  TOTAL capacitance per net, SAMPEX vs RWCap (V1 = same-layer sidewall + adjacent-layer overlap only)")
     for kind in ("routed", "cell", "supply"):

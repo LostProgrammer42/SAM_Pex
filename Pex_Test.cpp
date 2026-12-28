@@ -566,7 +566,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 // Every option overrides the matching tech-file line for this run only.
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
-    "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] "
+    "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] [--ground-uncounted=on|off] "
     "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
 
 // The on/off options and the Tech switch each one sets.
@@ -577,7 +577,7 @@ struct OnOffOption {
 static const OnOffOption ON_OFF_OPTIONS[] = {
     {"merge", &Tech::mergeFragmentsOn},     {"cap-env", &Tech::capEnvOn},        {"interlayer", &Tech::interlayerOn},
     {"arm", &Tech::crossingArmOn},          {"dedup", &Tech::crossingDedupOn},   {"ground", &Tech::groundOn},
-    {"ground-mirror", &Tech::groundMirror}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
+    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
     {"check", &Tech::bruteCheckOn},
 };
 // The options that take another kind of value.
@@ -729,9 +729,10 @@ static void printModelSettings(const Tech& tech) {
     if (tech.stretchEndsOn && tech.capEnvOn)
         printf("  with CAP_ENV ON: per-um value at the ends = %s (SAMELAYER_END_CAPENV; first test, ends not studied under planes)\n",
                tech.stretchEndUsesLocalCapEnv ? "CAP_ENV's at each end (LOCAL)" : "unshielded (NONE)");
+    groundOnlyCounted = tech.groundUncounted;
     if (tech.groundOn)
-        printf("Ground (substrate) capacitance: ON, model v3 (%s), mirror %s\n", tech.groundV3File.c_str(),
-               tech.groundMirror ? "ON" : "OFF");
+        printf("Ground (substrate) capacitance: ON, model v3 (%s), mirror %s%s\n", tech.groundV3File.c_str(),
+               tech.groundMirror ? "ON" : "OFF", tech.groundUncounted ? ", GROUND_UNCOUNTED ON (only metal pex couples to shields it)" : "");
     else
         printf("Ground (substrate) capacitance: OFF\n");
     if (!tech.interlayerOn)

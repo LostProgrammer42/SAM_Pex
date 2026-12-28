@@ -250,6 +250,7 @@ struct Tech {
     bool groundOn = false;    // GROUND ON: capacitance to the substrate, model v3 (GROUND_V3_FILE, shape-based)
     string groundV3File, groundV3Path;
     bool bruteCheckOn = true;   // --check=off: skip the brute-force double checks (they compare every shape with every other: too slow for a whole chip)
+    bool groundUncounted = false;  // GROUND_UNCOUNTED ON: see GroundV3.cpp (only metal pex couples to shields the ground)
     bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
     string crossingArmFile, crossingArmPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
     bool stretchEndsOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
@@ -649,6 +650,7 @@ inline bool Tech::*onOffKeywordFlag(const string& keyword) {
         {"INTERLAYER_ARM", &Tech::crossingArmOn},
         {"INTERLAYER", &Tech::interlayerOn},
         {"GROUND_MIRROR", &Tech::groundMirror},
+        {"GROUND_UNCOUNTED", &Tech::groundUncounted},
     };
     auto found = FLAGS.find(keyword);
     return found == FLAGS.end() ? nullptr : found->second;

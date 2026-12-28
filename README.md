@@ -77,6 +77,7 @@ Every option overrides the matching line in the tech file for this run only.
 | `--cap-env=on\|off` | `CAP_ENV` | Older same-layer model that also looks at metal above and below and at metal in the gap. Off by default: on CapBench it is less accurate than the default. |
 | `--end-capenv=local\|none` | `SAMELAYER_END_CAPENV` | Only with `CAP_ENV ON`: the end term uses CAP_ENV's per-µm value at each end (`local`) or the unshielded value (`none`). |
 | `--ground=on\|off` | `GROUND` | Capacitance from each net to the substrate (`GROUND_V3_FILE`). It is worked out per connected piece of metal from its area, outline and corners, then reduced by the other metal around and below it. |
+| `--ground-uncounted=on\|off` | `GROUND_UNCOUNTED` | Off by default. On: the ground model only lets metal that SAMPEX counts coupling to (the layer just below or above, near the wire, and same-layer metal) reduce a wire's capacitance to the substrate. Metal it has no coupling term for (two or more layers away, or on the next layer but beside the wire) then no longer makes that capacitance disappear; it is kept as ground. Helps short wires near power rails, e.g. I/O stubs at the chip edge, on stacks with closely spaced layers (see "Sky130 stack" below). |
 | `--ground-mirror=on\|off` | `GROUND_MIRROR` | What the ground model assumes lies past the edge of the layout. `on` treats it as mirror images of the layout, which suits a small window cut out of a bigger chip (like CapBench). `off` treats it as empty, which suits a whole chip. |
 | `--merge=on\|off` | `MERGE_FRAGMENTS` | Merges touching fragments of the same net's wire into one shape before extraction, so a wire split into pieces is treated as one. |
 | `--min-run=<um>` | `MIN_RUN` | Facing stretches shorter than this get no resistor cuts of their own (RC network only). 0 = off. |
@@ -130,6 +131,7 @@ INTERLAYER_DEDUP ON
 GROUND_V3_FILE Ground_V3_Capbench.cfg
 GROUND ON
 GROUND_MIRROR ON     # ON for windows cut from a chip, OFF for a whole chip
+GROUND_UNCOUNTED OFF # ON: only metal SAMPEX counts coupling to reduces the substrate capacitance
 ```
 
 **Resistance and wire handling**
@@ -235,6 +237,23 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 
 - **Output:** `<out>/summary.txt`, `nets.csv` (one row per net) and `pairs.csv` (one row per net pair).
 - **Reruns:** finished windows are skipped, so delete `<out>` after changing the tech file or a table.
+
+## Sky130 stack (work in progress)
+
+Tables for the real SkyWater 130 stack (`Tables/Sky130`, made from OpenROAD's `sky130.itf` with
+`Cap_Table_Generator/Solver_Setup/Itf_To_Stack.py`, conformal dielectrics included) are checked net by net against
+OpenROAD's field solver (fsv) on the caravel `user_proj_example` chip (`Cap_Table_Generator/Validation/Window_Vs_Fsv.py`).
+Every number below gives its settings; the work and the reasons are in the project notes.
+
+On this stack the metal layers sit 2-3x closer together than in CapBench's windows, which changes what matters:
+- metal above and below takes a much larger share of a wire's field, so `CAP_ENV ON` (side coupling that sees it)
+  helps here while it does not on CapBench;
+- metal on other layers next to a wire takes field that SAMPEX has no coupling term for (near misses, two layers
+  apart); `GROUND_UNCOUNTED ON` keeps that share as ground instead of losing it.
+Both are off by default, as on CapBench they are not better; they are given on the command line for Sky130 runs
+until a per-stack default is decided.
+
+Results so far will be filled in with their settings when the tables are final.
 
 ## SPEF output (for timing)
 

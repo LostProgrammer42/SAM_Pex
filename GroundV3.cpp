@@ -221,6 +221,12 @@ GroundStats groundStats;
 // the other nets; only their own value is left at 0.  On a whole chip a supply rail and the filler cells on it are one
 // huge piece, and the SPEF does not contain supply nets.
 static vector<char> groundSkipNet;
+// GROUND_UNCOUNTED ON (Dec 29): only metal that pex counts coupling to shields the substrate -- the layer just below /
+// above where it overlaps the piece grown by the vertical gap between the two layers, and same-layer metal.  Lower
+// layers 2+ down, and lower / upper metal beside the piece, take field the solver gives them but pex has no coupling
+// term for (the near-miss and skip-layer cases): with this on, that share stays with ground instead of vanishing.
+// Off (default) = every layer below and the layer above inside the footprint, as the fit's studies measure it.
+static bool groundOnlyCounted = false;
 
 inline vector<double> computeGround(const GroundTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes,
                                       const ShapeFinder& findNearby, const Rect& die, bool mirror, int netCount, bool collectStats) {
@@ -283,8 +289,28 @@ inline vector<double> computeGround(const GroundTables& tables, const vector<Lay
             vector<Rect> others, below, above;
             gatherMetal(layerIdx, grownBounds, &inCurrentPiece, others);
             for (int shapeId : memberIds) inCurrentPiece[shapeId] = 0;
-            for (int belowLayer = 0; belowLayer < layerIdx; ++belowLayer) gatherMetal(belowLayer, grownBounds, nullptr, below);
-            if (layerIdx + 1 < layerCount) gatherMetal(layerIdx + 1, grownBounds, nullptr, above);
+            if (!groundOnlyCounted) {
+                for (int belowLayer = 0; belowLayer < layerIdx; ++belowLayer) gatherMetal(belowLayer, grownBounds, nullptr, below);
+                if (layerIdx + 1 < layerCount) gatherMetal(layerIdx + 1, grownBounds, nullptr, above);
+            } else {
+                auto keepNear = [&](vector<Rect>& rects, double reach) {   // rects overlapping a piece rectangle grown by reach
+                    vector<Rect> kept;
+                    for (const Rect& rect : rects)
+                        for (const Rect& own : pieceRects) {
+                            Rect near = own.expanded(reach);
+                            if (rect.xMin < near.xMax && rect.xMax > near.xMin && rect.yMin < near.yMax && rect.yMax > near.yMin) { kept.push_back(rect); break; }
+                        }
+                    rects.swap(kept);
+                };
+                if (layerIdx > 0) {
+                    gatherMetal(layerIdx - 1, grownBounds, nullptr, below);
+                    keepNear(below, layers[layerIdx].zBottom - (layers[layerIdx - 1].zBottom + layers[layerIdx - 1].thickness));
+                }
+                if (layerIdx + 1 < layerCount) {
+                    gatherMetal(layerIdx + 1, grownBounds, nullptr, above);
+                    keepNear(above, layers[layerIdx + 1].zBottom - (layers[layerIdx].zBottom + layers[layerIdx].thickness));
+                }
+            }
             PieceFeatures feats = pieceFeatures(pieceRects, others, below, above, model.heightAboveSubstrate, model.minSpacing, tables.outlineStep);
             double isolatedFF = model.coefArea * feats.area + model.coefOutline * feats.outline + model.coefCorner * feats.convexCorners;
             double shield = shieldFactor(model, feats), pieceFF = isolatedFF * shield;
