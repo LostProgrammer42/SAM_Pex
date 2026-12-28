@@ -52,6 +52,20 @@ static double piecewiseInterp(const vector<pair<double, double>>& points, double
 // map a gap in um (IL_OPEN = open) to the interpolation coordinate: finite gaps as they are, open at IL_OPEN_GAP
 static double gapCoordinate(double gap) { return gap >= IL_OPEN / 2 ? IL_OPEN_GAP : min(gap, IL_OPEN_GAP); }
 
+// CORNER grid: bilinear in the two gap coordinates, clamped at the grid's ends
+static double cornerExtraAt(const vector<double>& gapsA, const vector<double>& gapsB, const vector<vector<double>>& grid, double gapA, double gapB) {
+    double xA = gapCoordinate(gapA), xB = gapCoordinate(gapB);
+    auto locate = [](const vector<double>& axis, double v, size_t& idx, double& frac) {
+        if (axis.size() == 1 || v <= axis.front()) { idx = 0; frac = 0; return; }
+        if (v >= axis.back()) { idx = axis.size() - 2; frac = 1; return; }
+        idx = 0; while (idx + 2 < axis.size() && v > axis[idx + 1]) ++idx;
+        frac = (v - axis[idx]) / (axis[idx + 1] - axis[idx]);
+    };
+    size_t ia, ib; double fa, fb;
+    locate(gapsA, xA, ia, fa); locate(gapsB, xB, ib, fb);
+    size_t ja = min(ia + 1, gapsA.size() - 1), jb = min(ib + 1, gapsB.size() - 1);
+    return (1 - fa) * ((1 - fb) * grid[ia][ib] + fb * grid[ia][jb]) + fa * ((1 - fb) * grid[ja][ib] + fb * grid[ja][jb]);
+}
 static double combineSideFactors(double factor1, double factor2, double interaction) {
     double excess1 = factor1 - 1, excess2 = factor2 - 1;
     return 1 + excess1 + excess2 + interaction * excess1 * excess2;
@@ -77,6 +91,13 @@ struct ArmFactorTable {                   // arm factors of one layer pair (env 
 
 struct CrossingTable {
     ArmFactorTable armTable;
+    // CORNER / CORNERK lines (Dec 28): extra coupling where an open-ish side of A meets an open-ish side of B, per corner
+    // in units of C0 at minimum widths (it does not grow with the widths), scaled by the far sides:
+    // (1 + etaA (phiA(far A side) - 1)) (1 + etaB (phiB(far B side) - 1))
+    bool hasCorners = false;
+    vector<double> cornerGapsA, cornerGapsB;     // gap coordinates (gapCoordinate), incl. minimum spacing (extra 0)
+    vector<vector<double>> cornerExtra;          // [iA][iB]
+    double cornerEtaA = 0, cornerEtaB = 0;
     double sideInteraction = 0;
     vector<double> widthsA, widthsB;
     vector<vector<double>> c0ByWidths;   // [iA][iB]
@@ -135,6 +156,7 @@ inline bool loadInterlayer(const string& path, const vector<Layer>& layers, Inte
     map<double, map<double, double>> unusedPsiToward, unusedPsiAway;   // keyed by e, then encoded (ga,gb)
     map<double, vector<array<double, 3>>> psiTowardRows, psiAwayRows;
     vector<array<double, 3>> crossC0Rows;
+    vector<array<double, 3>> cornerRows;     // CORNER <gapA> <gapB> <extra> of the XTABLE being read
     auto fail = [&](const string& message) { fprintf(stderr, "error: %s:%d: %s\n", path.c_str(), lineNumber, message.c_str()); return false; };
     auto buildPsiGrid = [](const vector<array<double, 3>>& rows, PsiGrid& grid) {
         set<double> firstAxis, secondAxis;
@@ -163,7 +185,7 @@ inline bool loadInterlayer(const string& path, const vector<Layer>& layers, Inte
             if (lowerIdx < 0 || upperIdx < 0) return fail("unknown layer in " + keyword + " " + lowerName + " " + upperName);
             if (upperIdx != lowerIdx + 1) return fail(keyword + " " + lowerName + " " + upperName + ": layers are not adjacent in the tech file");
             lowerLayer = lowerIdx;
-            if (keyword == "XTABLE") { crossTable = &tables.crossing[{lowerIdx, upperIdx}]; parTable = nullptr; phiRows[0].clear(); phiRows[1].clear(); crossC0Rows.clear(); }
+            if (keyword == "XTABLE") { crossTable = &tables.crossing[{lowerIdx, upperIdx}]; parTable = nullptr; phiRows[0].clear(); phiRows[1].clear(); crossC0Rows.clear(); cornerRows.clear(); }
             else { parTable = &tables.parallel[{lowerIdx, upperIdx}]; crossTable = nullptr; psiTowardRows.clear(); psiAwayRows.clear(); }
         } else if (keyword == "END") {
             if (crossTable) {
@@ -188,6 +210,19 @@ inline bool loadInterlayer(const string& path, const vector<Layer>& layers, Inte
                     if (sidePhi.gaps.empty()) return fail("XTABLE: no PHI rows for side " + string(side ? "B" : "A"));
                     for (auto& entry : sidePhi.widePhiByWidth) sort(entry.second.begin(), entry.second.end());
                 }
+                if (!cornerRows.empty()) {   // the grid, with the minimum-spacing row and column (no extra) added
+                    double minA = gapCoordinate(crossTable->sidePhi[0].gaps.front()), minB = gapCoordinate(crossTable->sidePhi[1].gaps.front());
+                    set<double> axisA{minA}, axisB{minB};
+                    for (auto& row : cornerRows) { axisA.insert(row[0]); axisB.insert(row[1]); }
+                    crossTable->cornerGapsA.assign(axisA.begin(), axisA.end()); crossTable->cornerGapsB.assign(axisB.begin(), axisB.end());
+                    crossTable->cornerExtra.assign(axisA.size(), vector<double>(axisB.size(), NAN));
+                    auto at = [](const vector<double>& axis, double v) { return size_t(lower_bound(axis.begin(), axis.end(), v - 1e-9) - axis.begin()); };
+                    for (size_t ib = 0; ib < axisB.size(); ++ib) crossTable->cornerExtra[at(crossTable->cornerGapsA, minA)][ib] = 0;
+                    for (size_t ia = 0; ia < axisA.size(); ++ia) crossTable->cornerExtra[ia][at(crossTable->cornerGapsB, minB)] = 0;
+                    for (auto& row : cornerRows) crossTable->cornerExtra[at(crossTable->cornerGapsA, row[0])][at(crossTable->cornerGapsB, row[1])] = row[2];
+                    for (auto& gridRow : crossTable->cornerExtra) for (double value : gridRow) if (std::isnan(value)) return fail("XTABLE: CORNER grid is not complete");
+                    crossTable->hasCorners = true;
+                }
             }
             if (parTable) {
                 sort(parTable->interactionByGap.begin(), parTable->interactionByGap.end());
@@ -200,6 +235,14 @@ inline bool loadInterlayer(const string& path, const vector<Layer>& layers, Inte
             crossTable = nullptr; parTable = nullptr;
         } else if (crossTable) {
             if (keyword == "K") { if (!(lineStream >> crossTable->sideInteraction)) return fail("expected: K <k>"); }
+            else if (keyword == "CORNER") {
+                string gapAText, gapBText; double extra, gapA, gapB;
+                if (!(lineStream >> gapAText >> gapBText >> extra) || !parseGapValue(gapAText, gapA) || !parseGapValue(gapBText, gapB))
+                    return fail("expected: CORNER <gap on A's layer|OPEN> <gap on B's layer|OPEN> <extra>");
+                cornerRows.push_back({gapCoordinate(gapA), gapCoordinate(gapB), extra});
+            } else if (keyword == "CORNERK") {
+                if (!(lineStream >> crossTable->cornerEtaA >> crossTable->cornerEtaB)) return fail("expected: CORNERK <etaA> <etaB>");
+            }
             else if (keyword == "C0") {
                 double widthA, widthB, c0Value; if (!(lineStream >> widthA >> widthB >> c0Value) || !(c0Value > 0)) return fail("expected: C0 <wA> <wB> <fF>");
                 crossC0Rows.push_back({widthA, widthB, c0Value});
@@ -630,9 +673,23 @@ inline double interlayerCoupling(const InterlayerTables& tables, const vector<La
         auto phiFor = [&](int side, const SideState& state, double width) {
             return phiOfSide(crossTable.sidePhi[side], state.gap, state.gap >= IL_OPEN / 2 ? 3 : state.depth, width);
         };
-        double sideFactorA = combineSideFactors(phiFor(0, stateAPlus, widthA), phiFor(0, stateAMinus, widthA), crossTable.sideInteraction);
-        double sideFactorB = combineSideFactors(phiFor(1, stateBPlus, widthB), phiFor(1, stateBMinus, widthB), crossTable.sideInteraction);
-        double coupling = crossingC0(crossTable, widthA, widthB) * sideFactorA * sideFactorB;
+        double phiAPlus = phiFor(0, stateAPlus, widthA), phiAMinus = phiFor(0, stateAMinus, widthA);
+        double phiBPlus = phiFor(1, stateBPlus, widthB), phiBMinus = phiFor(1, stateBMinus, widthB);
+        double sideFactorA = combineSideFactors(phiAPlus, phiAMinus, crossTable.sideInteraction);
+        double sideFactorB = combineSideFactors(phiBPlus, phiBMinus, crossTable.sideInteraction);
+        double coupling;
+        if (!crossTable.hasCorners) coupling = crossingC0(crossTable, widthA, widthB) * sideFactorA * sideFactorB;
+        else {
+            auto corner = [&](const SideState& a, const SideState& b, double phiFarA, double phiFarB) {
+                return cornerExtraAt(crossTable.cornerGapsA, crossTable.cornerGapsB, crossTable.cornerExtra, a.gap, b.gap) *
+                       (1 + crossTable.cornerEtaA * (phiFarA - 1)) * (1 + crossTable.cornerEtaB * (phiFarB - 1));
+            };
+            double extra = corner(stateAPlus, stateBPlus, phiAMinus, phiBMinus) + corner(stateAPlus, stateBMinus, phiAMinus, phiBPlus) +
+                           corner(stateAMinus, stateBPlus, phiAPlus, phiBMinus) + corner(stateAMinus, stateBMinus, phiAPlus, phiBPlus);
+            // the corner fringe does not grow with the wires' widths: extra is in units of C0 at minimum widths
+            coupling = crossingC0(crossTable, widthA, widthB) * sideFactorA * sideFactorB +
+                       crossingC0(crossTable, crossTable.sidePhi[0].minWidth, crossTable.sidePhi[1].minWidth) * extra;
+        }
         if (tables.armOn && crossTable.armTable.loaded) coupling *= crossingArmFactor(crossTable, shapes, findNearby, lower, upper, widthA, widthB, spacingA, spacingB, sideFactorA, sideFactorB, stateAPlus, stateAMinus, stateBPlus, stateBMinus);
         if (geomOut) {
             geomOut->slabXMin = max(lower.box.xMin, upper.box.xMin); geomOut->slabXMax = min(lower.box.xMax, upper.box.xMax);
