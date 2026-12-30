@@ -395,6 +395,8 @@ static double crossingC0(const CrossingTable& table, double widthA, double width
 }
 
 // Position coordinate for a parallel run: overlapping (e < 0) -> -(overlap fraction) in [-1, 0); side by side -> e.
+static bool parallelWidthAtEdge = false;   // set from Tech::parallelWidthAtEdge (PARALLEL_WIDTH_AT_EDGE)
+
 static double parallelPosition(double edgeGap, double widthA, double widthB) {
     if (edgeGap >= 0) return edgeGap;
     double fullOverlap = (widthA + widthB) / 2;
@@ -458,7 +460,10 @@ static double parallelCouplingPerUm(const ParallelTable& table, double edgeGap, 
     }
     sort(logValues.begin(), logValues.end());
     double value = exp(piecewiseInterp(logValues, position));
-    return value * parallelC0(table, widthA, widthB, position) / parallelC0(table, minWidthA, minWidthB, position);
+    // width scaling: side by side (e > 0) the ratio is taken at e = 0 when PARALLEL_WIDTH_AT_EDGE is on (the table's
+    // C0 at larger e is measured between crowded neighbours and is close to zero, so its width ratio is noise)
+    double widthPosition = (parallelWidthAtEdge && position > 0) ? 0.0 : position;
+    return value * parallelC0(table, widthA, widthB, widthPosition) / parallelC0(table, minWidthA, minWidthB, widthPosition);
 }
 
 // ---------------------------------------------------------------- neighbour search
