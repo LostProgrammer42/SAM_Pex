@@ -250,11 +250,14 @@ struct Tech {
     bool groundOn = false;    // GROUND ON: capacitance to the substrate, model v3 (GROUND_V3_FILE, shape-based)
     string groundV3File, groundV3Path;
     bool bruteCheckOn = true;   // --check=off: skip the brute-force double checks (they compare every shape with every other: too slow for a whole chip)
-    bool groundUncounted = false;  // GROUND_UNCOUNTED ON: see GroundV3.cpp (only metal pex couples to shields the ground)
+    bool parallelWidthAtEdge = true;   // PARALLEL_WIDTH_AT_EDGE (ON by default): side-by-side inter-layer runs take the width ratio at e = 0 (Interlayer.cpp)
+    bool groundUncounted = true;   // GROUND_UNCOUNTED (ON by default): see GroundV3.cpp (only metal pex couples to shields the ground)
     bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
     string crossingArmFile, crossingArmPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
     bool stretchEndsOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
     string stretchEndFile, stretchEndPath;  // SAMELAYER_END_FILE, resolved like INTERLAYER_FILE
+    bool samelayerOuterOn = false;   // SAMELAYER_OUTER ON: same-layer pairs scaled for metal on the wires' outer sides (Outer.cpp)
+    string samelayerOuterFile, samelayerOuterPath;  // SAMELAYER_OUTER_FILE, resolved like INTERLAYER_FILE
     bool stretchEndEnvOn = false;    // SAMELAYER_END_ENV ON: v2, the ends' surroundings (ENDINLINE / ENDFAR in the end table)
     bool stretchEndUsesLocalCapEnv = true;  // SAMELAYER_END_CAPENV LOCAL|NONE: with CAP_ENV ON, the ends use CAP_ENV's per-um value
                                  // at each end (LOCAL) or the unshielded one (NONE)
@@ -394,6 +397,11 @@ inline bool loadCaptable(const string& path, Tech& tech) {
         tech.crossingArmPath = tech.crossingArmFile;
         size_t lastSlash = path.find_last_of("/\\");
         if (tech.crossingArmPath[0] != '/' && lastSlash != string::npos) tech.crossingArmPath = path.substr(0, lastSlash + 1) + tech.crossingArmPath;
+    }
+    if (!tech.samelayerOuterFile.empty()) {
+        tech.samelayerOuterPath = tech.samelayerOuterFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.samelayerOuterPath[0] != '/' && lastSlash != string::npos) tech.samelayerOuterPath = path.substr(0, lastSlash + 1) + tech.samelayerOuterPath;
     }
     if (!tech.stretchEndFile.empty()) {
         tech.stretchEndPath = tech.stretchEndFile;
@@ -651,6 +659,8 @@ inline bool Tech::*onOffKeywordFlag(const string& keyword) {
         {"INTERLAYER", &Tech::interlayerOn},
         {"GROUND_MIRROR", &Tech::groundMirror},
         {"GROUND_UNCOUNTED", &Tech::groundUncounted},
+        {"PARALLEL_WIDTH_AT_EDGE", &Tech::parallelWidthAtEdge},
+        {"SAMELAYER_OUTER", &Tech::samelayerOuterOn},
     };
     auto found = FLAGS.find(keyword);
     return found == FLAGS.end() ? nullptr : found->second;
@@ -736,6 +746,8 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.crossingArmFile;
         } else if (keyword == "SAMELAYER_END_FILE") {
             lineStream >> tech.stretchEndFile;
+        } else if (keyword == "SAMELAYER_OUTER_FILE") {
+            lineStream >> tech.samelayerOuterFile;
         } else if (keyword == "GROUND_FILE") {
             fprintf(stderr, "error: GROUND_FILE (ground model v1) was removed -- v1 is shelved; use GROUND_V3_FILE\n");
             return false;

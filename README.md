@@ -3,7 +3,7 @@
 ![version](https://img.shields.io/badge/version-1.1-blue)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-00599C)
 ![Python](https://img.shields.io/badge/python-3.11-3776AB)
-![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-9.9%25%20mean%20error-brightgreen)
+![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-9.1%25%20mean%20error-brightgreen)
 ![speed](https://img.shields.io/badge/speed-13%20ms%20per%20window-informational)
 
 SAMPEX is a fast parasitic capacitance extractor. It reads a DEF layout and a tech file, and writes the
@@ -14,15 +14,23 @@ and no training data. Tables for another process are made with one command (see 
 
 ## Results
 
-These are on CapBench (Sky130HD), compared against the RWCap field solver.
+These are on CapBench (Sky130HD), compared against the RWCap field solver, with these settings
+(`Tables/Tech_Capbench.cfg`, `GROUND_UNCOUNTED ON`, `CAP_ENV OFF`, `PARALLEL_WIDTH_AT_EDGE OFF`; Dec 29).
 
 | Nets | Windows | Mean error | Median | Within 20% |
 |---|---|---|---|---|
-| Routed nets | all 17,668 | 9.9% | 7.4% | 90% |
-| Cell nets | all 17,668 | 12.5% | 9.5% | 82% |
-| Supply nets | all 17,668 | 11.5% | 7.8% | 87% |
-| Routed nets, SAMPEX | 1,552 with OpenRCX labels (15,177 nets) | 11.2% | 8.8% | 86% |
+| Routed nets | all 17,668 | 9.1% | 7.6% | 92% |
+| Cell nets | all 17,668 | 11.8% | 9.8% | 83% |
+| Supply nets | all 17,668 | 7.5% | 5.2% | 94% |
+| Routed nets, SAMPEX | 1,552 with OpenRCX labels (15,177 nets) | 10.7% | 9.0% | 87% |
 | Routed nets, OpenRCX | same 1,552 | 38.5% | 32.3% | 34% |
+
+These were measured before `PARALLEL_WIDTH_AT_EDGE` became the default (Dec 29); they have not been rerun with it yet.
+
+With `--ground-uncounted=off` (the default before Dec 29) these were routed 9.9% / 7.4% / 90%, cell 12.5%,
+supply 11.5%, SAMPEX on the OpenRCX nets 11.2%. The new setting adds about 6% to routed totals on average
+(signed error −2.1% → +4.4%): part of what it keeps as ground is, in RWCap, coupling to a neighbouring signal net
+that SAMPEX has no term for.
 
 Since Dec 27 (v1.1) same-layer neighbours are looked for as far as each layer sits above the substrate (met1 3 µm ..
 met4 / met5 8 µm), with table rows out to that distance; before, everything stopped at 2 µm. V1 (all 2 µm) was
@@ -71,13 +79,15 @@ Every option overrides the matching line in the tech file for this run only.
 | `--halo=<um>` | `HALO` | How far sideways pex looks for same-layer neighbours. Default 2.0 µm. Pairs farther apart get no coupling. |
 | `--interlayer=on\|off` | `INTERLAYER` | Coupling between adjacent layers from the FastCap2 table (`INTERLAYER_FILE`): wires that cross and wires that run on top of each other. `off` uses a plain ε·area/gap formula. |
 | `--arm=on\|off` | `INTERLAYER_ARM` | Scales each crossing by how far the wires continue on each side of it ("arm length"). A short stub crossing a wire couples less than two long wires. Needs `INTERLAYER ON`. |
+| `--parallel-width-at-edge=on\|off` | `PARALLEL_WIDTH_AT_EDGE` | On by default (since Dec 29). Wires on adjacent layers that run side by side without overlapping: the table's correction for wider wires is taken at zero edge gap. Off: it is taken at the run's own gap, where the table's values are close to zero, so a wide wire 0.5 µm away (e.g. li1 power plates of decap cells beside a met1 wire) could get several times too much coupling. Needs `INTERLAYER ON`. |
+| `--samelayer-outer=on\|off` | `SAMELAYER_OUTER` | Off unless the tech file turns it on (tech files made by Cap_Table_Generator's Calibrate.py from Dec 30 do). Same-layer pairs scaled down for metal on the wires' outer sides; see *Same-layer outer sides* below. Needs `SAMELAYER_OUTER_FILE` (from `Same_Layer/Outer_Study.py`). |
 | `--dedup=on\|off` | `INTERLAYER_DEDUP` | Counts each crossing spot once. Without it, a via pad on a wire end or a sliver of overlapping shapes can be counted several times. Needs `INTERLAYER ON`. |
 | `--ends=on\|off` | `SAMELAYER_END` | Adds the extra coupling at the two ends of a same-layer facing stretch. The field wraps around the end of the shorter wire, so the coupling there is more than the per-µm value. |
 | `--end-env=on\|off` | `SAMELAYER_END_ENV` | Scales each end by its surroundings: metal continuing past the end, and a neighbour on the far side. Only matters with `SAMELAYER_END ON`. |
 | `--cap-env=on\|off` | `CAP_ENV` | Older same-layer model that also looks at metal above and below and at metal in the gap. Off by default: on CapBench it is less accurate than the default. |
 | `--end-capenv=local\|none` | `SAMELAYER_END_CAPENV` | Only with `CAP_ENV ON`: the end term uses CAP_ENV's per-µm value at each end (`local`) or the unshielded value (`none`). |
 | `--ground=on\|off` | `GROUND` | Capacitance from each net to the substrate (`GROUND_V3_FILE`). It is worked out per connected piece of metal from its area, outline and corners, then reduced by the other metal around and below it. |
-| `--ground-uncounted=on\|off` | `GROUND_UNCOUNTED` | Off by default. On: the ground model only lets metal that SAMPEX counts coupling to (the layer just below or above, near the wire, and same-layer metal) reduce a wire's capacitance to the substrate. Metal it has no coupling term for (two or more layers away, or on the next layer but beside the wire) then no longer makes that capacitance disappear; it is kept as ground. Helps short wires near power rails, e.g. I/O stubs at the chip edge, on stacks with closely spaced layers (see "Sky130 stack" below). |
+| `--ground-uncounted=on\|off` | `GROUND_UNCOUNTED` | On by default (since Dec 29; a tech file without the line gets ON). On: the ground model only lets metal that SAMPEX counts coupling to (the layer just below or above, near the wire, and same-layer metal) reduce a wire's capacitance to the substrate. Metal it has no coupling term for (two or more layers away, or on the next layer but beside the wire) then no longer makes that capacitance disappear; it is kept as ground. Helps short wires near power rails, e.g. I/O stubs at the chip edge, on stacks with closely spaced layers (see "Sky130 stack" below). |
 | `--ground-mirror=on\|off` | `GROUND_MIRROR` | What the ground model assumes lies past the edge of the layout. `on` treats it as mirror images of the layout, which suits a small window cut out of a bigger chip (like CapBench). `off` treats it as empty, which suits a whole chip. |
 | `--merge=on\|off` | `MERGE_FRAGMENTS` | Merges touching fragments of the same net's wire into one shape before extraction, so a wire split into pieces is treated as one. |
 | `--min-run=<um>` | `MIN_RUN` | Facing stretches shorter than this get no resistor cuts of their own (RC network only). 0 = off. |
@@ -113,7 +123,32 @@ DENSITY_WINDOW 1.0                    # CAP_ENV only: length over which metal de
 SAMELAYER_END_FILE Endtable_Capbench.cfg
 SAMELAYER_END ON                      # extra coupling at stretch ends
 SAMELAYER_END_ENV ON                  # ends scaled by their surroundings
+SAMELAYER_OUTER_FILE Outer_Sky130.cfg # factors for metal on the wires' outer sides (Outer_Study.py)
+SAMELAYER_OUTER ON                    # off when the line is missing
 ```
+
+**Same-layer outer sides (`SAMELAYER_OUTER`, Dec 30)**
+
+The captable is solved on two wires with nothing else on their layer. In a bus, a wire on A's far side (away from B)
+takes part of A's field, so less of it reaches B. FastCap2-style solvers (fsv, Sky130 ITF stack, minimum met1 wires)
+show C_AB down 7% with one wire at minimum gap beside A when A and B are at minimum spacing, and down 13–15% when A
+and B are 4× apart. Without this, a clean 5-wire met1 bus came out 12.5% high per adjacent pair. Metal on the layer
+just below or above takes most of the effect away (met1: 0.929 alone, 0.960 over a plane, 0.971 under one, 0.996
+between two).
+
+With `SAMELAYER_OUTER ON`, for every same-layer pair A–B:
+
+1. For each wire, the run facing the other wire is split by the nearest same-layer shape of another net on the
+   wire's far side, within 2× the table's largest gap. Each piece takes the factor f(s / min spacing, g / min spacing)
+   from the table (interpolated in log s and log g; past the largest gap the factor goes back to 1, reaching it at 2×
+   that gap); the wire's factor is the length-weighted mean, so a run with nothing beside it keeps 1.
+2. The reduction (1 − f) is scaled by (1 − KBELOW · e_below)(1 − KABOVE · e_above), where e = 1 − exp(−6.6 d) and d
+   is the metal density on the layer below / above over the strip from A's far edge to B's far edge along the run.
+3. C_AB (sidewall and its pieces) is multiplied by f_A · f_B.
+
+The table (`OUTER <layer>`, `KBELOW`, `KABOVE`, rows `<s/smin> <g/smin> <factor>`, `END`) comes from
+`Cap_Table_Generator/Same_Layer/Outer_Study.py`, which `Calibrate.py` runs. Layers without an `OUTER` block keep
+factor 1. Off: output identical to before.
 
 **Adjacent-layer coupling**
 
@@ -123,6 +158,7 @@ INTERLAYER ON
 INTERLAYER_ARM_FILE Interlayer_Arm_Capbench.cfg  # arm-length factors
 INTERLAYER_ARM ON
 INTERLAYER_DEDUP ON
+PARALLEL_WIDTH_AT_EDGE ON  # default; side-by-side runs: width correction at zero gap
 ```
 
 **Ground (substrate)**
@@ -131,7 +167,7 @@ INTERLAYER_DEDUP ON
 GROUND_V3_FILE Ground_V3_Capbench.cfg
 GROUND ON
 GROUND_MIRROR ON     # ON for windows cut from a chip, OFF for a whole chip
-GROUND_UNCOUNTED OFF # ON: only metal SAMPEX counts coupling to reduces the substrate capacitance
+GROUND_UNCOUNTED ON  # default; only metal SAMPEX counts coupling to reduces the substrate capacitance
 ```
 
 **Resistance and wire handling**
@@ -167,7 +203,7 @@ pex always reads DEF. Results depend on how much of the layout's metal is in it.
 |---|---|---|---|
 | **Full geometry, complete GDS** | Every piece of metal of a finished layout; nets found from the metal and named from its labels | `Tools/Gds_To_Def.py --gds chip.gds` | — |
 | **Full geometry, routed DEF + cell GDS** | The router's wires and vias, and inside every cell its real metal: pins, internal wiring, rails | `Tools/Gds_To_Def.py --def routed.def --cells ...` | see below |
-| **Full geometry, CAP3D** | Every piece of metal of a 3-D layout (CapBench's windows) | `Tools/Cap3d_To_Def.py` | 9.9% |
+| **Full geometry, CAP3D** | Every piece of metal of a 3-D layout (CapBench's windows) | `Tools/Cap3d_To_Def.py` | 9.1% |
 | **Post-route** | Routed DEF plus each cell's LEF view (pins and obstructions): the same input OpenRCX gets | `Tools/Lef_To_Def.py window.def tech.lef cells.lef out.def` | about 22% |
 | **Routing only** | The routed DEF as it comes from the router | No conversion | about 36% |
 
@@ -232,7 +268,7 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 | `--lef-mode TECH_LEF CELL_LEF` | Post-route mode: routed DEF plus cell LEFs |
 | `--gds-mode LAYER_MAP TECH_LEF CELL_GDS ...` | Full geometry from the routed DEF plus cell GDS (`Gds_To_Def.py`), e.g. `--gds-mode Tools/Layer_Maps/Gds_Sky130.cfg Libraries/Sky130_Fd_Sc_Hd/tech/sky130_fd_sc_hd.tlef Libraries/Sky130_Fd_Sc_Hd/cells` |
 | `--keep` | Keep each window's DEF and `.sampex` |
-| `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror` | Passed on to pex, as in Options |
+| `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror`, `--ground-uncounted`, `--parallel-width-at-edge`, `--samelayer-outer` | Passed on to pex, as in Options |
 | `--out` | Output folder |
 
 - **Output:** `<out>/summary.txt`, `nets.csv` (one row per net) and `pairs.csv` (one row per net pair).
@@ -250,10 +286,21 @@ On this stack the metal layers sit 2-3x closer together than in CapBench's windo
   helps here while it does not on CapBench;
 - metal on other layers next to a wire takes field that SAMPEX has no coupling term for (near misses, two layers
   apart); `GROUND_UNCOUNTED ON` keeps that share as ground instead of losing it.
-Both are off by default, as on CapBench they are not better; they are given on the command line for Sky130 runs
-until a per-stack default is decided.
+`GROUND_UNCOUNTED` is on by default (it is better on CapBench too, see Results). `CAP_ENV` is off by default, as on
+CapBench it is not better; it is given on the command line for Sky130 runs until a per-stack default is decided.
 
-Results so far will be filled in with their settings when the tables are final.
+Caravel `user_proj_example`, 200 nets against fsv (fsv tolerance 1%, halo 10 µm, pins in the net, no vias), Dec 29
+tables (anchored ground fit with square-root features, crossing corner terms):
+
+| Settings | Within 5% or 0.1 fF | Within 5% | Median | 90th pct | Mean error | Couplings within 20% |
+|---|---|---|---|---|---|---|
+| `CAP_ENV OFF`, `GROUND_UNCOUNTED OFF` | 26.0% | 13.5% | +3.3% | 33.7% | 18.9% | 46.5% |
+| `CAP_ENV ON`, `GROUND_UNCOUNTED OFF` | 38.0% | 23.5% | −2.4% | 40.8% | 14.5% | 64.0% |
+| `CAP_ENV ON`, `GROUND_UNCOUNTED ON`, `PARALLEL_WIDTH_AT_EDGE OFF` | 45.0% | 19.0% | +0.7% | 22.0% | 11.2% | 64.0% |
+| `CAP_ENV ON`, `GROUND_UNCOUNTED ON`, `PARALLEL_WIDTH_AT_EDGE ON` (current defaults + `--cap-env=on`) | 51.5% | 26.0% | −0.4% | 22.0% | 10.1% | 64.2% |
+
+Couplings: signal couplings above 5% of the net's total (n = 609). The tables made before the Dec 29 recalibration
+gave 15.0% / 15.0% / +1.6% / 51.6% / 25.6% / 36.9%.
 
 ## SPEF output (for timing)
 
@@ -431,10 +478,11 @@ The run can be stopped at any time (Ctrl-C) and started again with the same comm
 
 What happens, in order:
 
-1. **Solve.** Nine FastCap2 studies: same-layer pairs, far spacings, crossings and parallel runs, crossing arms,
-   line ends (three studies) and ground (two studies). Logs go to `Results/<Name>/Logs/`.
+1. **Solve.** Eleven FastCap2 studies: same-layer pairs, far spacings, same-layer outer sides, crossings and
+   parallel runs, crossings with open sides (corners), crossing arms, line ends (three studies) and ground (two
+   studies). Logs go to `Results/<Name>/Logs/`.
 2. **Write.** `Captable_<Name>.cfg`, `Interlayer_<Name>.cfg`, `Interlayer_Arm_<Name>.cfg`, `Endtable_<Name>.cfg`,
-   `Ground_V3_<Name>.cfg` and `Tech_<Name>.cfg`.
+   `Outer_<Name>.cfg`, `Ground_V3_<Name>.cfg` and `Tech_<Name>.cfg`.
 3. **Self-check.** Cases that are not table points (widths and spacings between the grid points) are solved in
    FastCap2 and extracted by pex with the new tech file. The result is in `Results/<Name>/Self_Check.txt`.
 4. **Cost.** Solves and solver CPU hours spent.

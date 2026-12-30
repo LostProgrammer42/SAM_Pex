@@ -11,6 +11,7 @@
 #include "Interlayer.cpp"     // adjacent-layer coupling from the FastCap2 table
 #include "GroundV3.cpp"       // ground (substrate) capacitance
 #include "Ends.cpp"           // extra coupling at the ends of same-layer facing stretches
+#include "Outer.cpp"          // same-layer pairs: metal on the wires' outer sides (SAMELAYER_OUTER)
 #include "RCNet.cpp"          // resistor network with the coupling capacitors on it
 #include "Spef.cpp"           // cell pins on the network, ground on the nodes, SPEF output
 
@@ -297,6 +298,11 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                 addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn);
         }
     }
+    if (tech.samelayerOuterOn && coupling.sidewallFF > 0) {     // metal on the wires' outer sides (Outer.cpp)
+        double outer = outerPairFactor(shapes, findNearby, tech, shapes[idxA], shapes[idxB]);
+        coupling.sidewallFF *= outer;
+        for (auto& piece : geom.pieces) piece.capFF *= outer;
+    }
     if (coupling.totalFF() > 0) {
         NetPair netPair(min(shapes[idxA].net, shapes[idxB].net), max(shapes[idxA].net, shapes[idxB].net));
         Coupling& netPairSum = couplings[netPair];
@@ -577,7 +583,7 @@ struct OnOffOption {
 static const OnOffOption ON_OFF_OPTIONS[] = {
     {"merge", &Tech::mergeFragmentsOn},     {"cap-env", &Tech::capEnvOn},        {"interlayer", &Tech::interlayerOn},
     {"arm", &Tech::crossingArmOn},          {"dedup", &Tech::crossingDedupOn},   {"ground", &Tech::groundOn},
-    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
+    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"parallel-width-at-edge", &Tech::parallelWidthAtEdge}, {"samelayer-outer", &Tech::samelayerOuterOn}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
     {"check", &Tech::bruteCheckOn},
 };
 // The options that take another kind of value.
@@ -697,6 +703,14 @@ static bool loadModelTables(Tech& tech) {
         }
     }
     if (!tech.stretchEndsOn) tech.stretchEndEnvOn = false;
+    if (tech.samelayerOuterOn) {
+        if (tech.samelayerOuterPath.empty()) {
+            fprintf(stderr, "error: SAMELAYER_OUTER ON needs a SAMELAYER_OUTER_FILE line in the tech file\n");
+            return false;
+        }
+        if (!loadOuterTable(tech.samelayerOuterPath, tech.layers, outerTables)) return false;
+        printf("Same-layer outer sides (SAMELAYER_OUTER): ON (%s)\n", tech.samelayerOuterFile.c_str());
+    }
     if (tech.interlayerOn && tech.crossingArmOn) {
         if (tech.crossingArmPath.empty()) {
             fprintf(stderr, "error: INTERLAYER_ARM ON needs an INTERLAYER_ARM_FILE line in the tech file\n");
@@ -730,6 +744,8 @@ static void printModelSettings(const Tech& tech) {
         printf("  with CAP_ENV ON: per-um value at the ends = %s (SAMELAYER_END_CAPENV; first test, ends not studied under planes)\n",
                tech.stretchEndUsesLocalCapEnv ? "CAP_ENV's at each end (LOCAL)" : "unshielded (NONE)");
     groundOnlyCounted = tech.groundUncounted;
+    parallelWidthAtEdge = tech.parallelWidthAtEdge;
+    if (tech.interlayerOn && tech.parallelWidthAtEdge) printf("Side-by-side inter-layer runs: width ratio at e = 0 (PARALLEL_WIDTH_AT_EDGE ON)\n");
     if (tech.groundOn)
         printf("Ground (substrate) capacitance: ON, model v3 (%s), mirror %s%s\n", tech.groundV3File.c_str(),
                tech.groundMirror ? "ON" : "OFF", tech.groundUncounted ? ", GROUND_UNCOUNTED ON (only metal pex couples to shields it)" : "");
