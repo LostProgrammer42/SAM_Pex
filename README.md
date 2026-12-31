@@ -14,20 +14,26 @@ and no training data. Tables for another process are made with one command (see 
 
 ## Results
 
-These are on CapBench (Sky130HD), compared against the RWCap field solver, with these settings
-(`Tables/Tech_Capbench.cfg`, `GROUND_UNCOUNTED ON`, `CAP_ENV OFF`, `PARALLEL_WIDTH_AT_EDGE OFF`; Dec 29).
+These are on CapBench (Sky130HD), compared against the RWCap field solver, with `Tables/Tech_Capbench.cfg` as in the
+repository on Dec 31 (`SAMELAYER_OUTER ON` with `Outer_Capbench.cfg`, `GROUND_UNCOUNTED ON`, `CAP_ENV OFF`).
 
-| Nets | Windows | Mean error | Median | Within 20% |
-|---|---|---|---|---|
-| Routed nets | all 17,668 | 9.1% | 7.6% | 92% |
-| Cell nets | all 17,668 | 11.8% | 9.8% | 83% |
-| Supply nets | all 17,668 | 7.5% | 5.2% | 94% |
-| Routed nets, SAMPEX | 1,552 with OpenRCX labels (15,177 nets) | 10.7% | 9.0% | 87% |
-| Routed nets, OpenRCX | same 1,552 | 38.5% | 32.3% | 34% |
+| Nets | Windows | Mean error | Median | Within 5% | Within 20% |
+|---|---|---|---|---|---|
+| Routed nets | all 17,668 | 7.8% | 5.8% | 45% | 93% |
+| Cell nets | all 17,668 | 10.8% | 8.2% | 33% | 85% |
+| Supply nets | all 17,668 | 7.3% | 4.8% | 51% | 94% |
+| Routed nets, SAMPEX | 1,552 with OpenRCX labels (15,177 nets) | 9.4% | 7.5% | 36% | 90% |
+| Routed nets, OpenRCX | same 1,552 | 38.5% | 32.3% | 11% | 34% |
 
-These were measured before `PARALLEL_WIDTH_AT_EDGE` became the default (Dec 29); they have not been rerun with it yet.
+`SAMELAYER_OUTER` (metal on the outer sides of a same-layer pair takes part of its field; Dec 31 on CapBench, its
+table from `Same_Layer/Outer_Study.py` on the CapBench stack) took these from routed 9.1% / 7.6% / 34% / 92%, cell
+11.8% / 9.8% / 27% / 83%, supply 7.6% / 5.3% / 48% / 94%, SAMPEX on the OpenRCX nets 10.7% / 9.1% / 29% / 87%.
+Same-layer pairs alone: mean error 26.8% -> 23.5%, median 17.8% -> 14.3%, signed +2.6% -> -5.8%. SAMPEX's total
+coupling went from 1.4% above RWCap's to 3.9% below, and its ground is 10.4% of RWCap's totals against RWCap's 6.7%
+(which includes its box walls), so part of the gain in totals is the two offsetting each other.
+`GROUND_SECTION` (Dec 31) changes nothing on CapBench: its windows are at most 5.4 µm and no piece is long enough.
 
-With `--ground-uncounted=off` (the default before Dec 29) these were routed 9.9% / 7.4% / 90%, cell 12.5%,
+Before `SAMELAYER_OUTER`, with `--ground-uncounted=off` (the default before Dec 29), they were routed 9.9% / 7.4% / 90%, cell 12.5%,
 supply 11.5%, SAMPEX on the OpenRCX nets 11.2%. The new setting adds about 6% to routed totals on average
 (signed error −2.1% → +4.4%): part of what it keeps as ground is, in RWCap, coupling to a neighbouring signal net
 that SAMPEX has no term for.
@@ -38,8 +44,8 @@ routed 10.8%, cell 12.9%, supply 13.7% (`Tables/Capbench_V1/`, or `--halo=2.0`).
 whole chip (caravel `user_proj_example`, checked against FastCap2) long wires went from 13.5% to 12.4% mean error.
 
 - **Speed:** about 13 ms per window, including the CAP3D-to-DEF conversion.
-- **Pair coverage:** the net pairs SAMPEX reports hold 95.9% of RWCap's total coupling (V1 tables; the far rows add a
-  little: 97.8% -> 98.1% on the first 50 windows).
+- **Pair coverage:** the net pairs SAMPEX reports hold 96.5% of RWCap's total coupling (all windows, Dec 31; V1 tables
+  95.9%).
 
 ## Build
 
@@ -270,7 +276,7 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 | `--lef-mode TECH_LEF CELL_LEF` | Post-route mode: routed DEF plus cell LEFs |
 | `--gds-mode LAYER_MAP TECH_LEF CELL_GDS ...` | Full geometry from the routed DEF plus cell GDS (`Gds_To_Def.py`), e.g. `--gds-mode Tools/Layer_Maps/Gds_Sky130.cfg Libraries/Sky130_Fd_Sc_Hd/tech/sky130_fd_sc_hd.tlef Libraries/Sky130_Fd_Sc_Hd/cells` |
 | `--keep` | Keep each window's DEF and `.sampex` |
-| `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror`, `--ground-uncounted`, `--parallel-width-at-edge`, `--samelayer-outer` | Passed on to pex, as in Options |
+| `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror`, `--ground-uncounted`, `--ground-section`, `--parallel-width-at-edge`, `--samelayer-outer` | Passed on to pex, as in Options |
 | `--out` | Output folder |
 
 - **Output:** `<out>/summary.txt`, `nets.csv` (one row per net) and `pairs.csv` (one row per net pair).
