@@ -573,7 +573,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
     "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] [--ground-uncounted=on|off] "
-    "[--end-capenv=local|none] [--halo=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
+    "[--end-capenv=local|none] [--halo=um] [--ground-section=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
 
 // The on/off options and the Tech switch each one sets.
 struct OnOffOption {
@@ -587,7 +587,7 @@ static const OnOffOption ON_OFF_OPTIONS[] = {
     {"check", &Tech::bruteCheckOn},
 };
 // The options that take another kind of value.
-static const char* VALUE_OPTIONS[] = {"model", "min-run", "halo", "end-capenv", "pins", "spef"};
+static const char* VALUE_OPTIONS[] = {"model", "min-run", "halo", "end-capenv", "pins", "spef", "ground-section"};
 
 struct CommandLine {
     string defPath = "test.def", techPath = "tech.cfg", outPath = "out.sampex";
@@ -666,6 +666,7 @@ static bool applyCommandLineOptions(const CommandLine& cmd, Tech& tech) {
         tech.stretchEndUsesLocalCapEnv = value == "local";
     }
     if (given("min-run") && !parseLengthOption("min-run", cmd.options.at("min-run"), false, tech.minRunLength)) return false;
+    if (given("ground-section") && !parseLengthOption("ground-section", cmd.options.at("ground-section"), false, tech.groundSection)) return false;
     if (given("halo") && !parseLengthOption("halo", cmd.options.at("halo"), true, tech.halo)) return false;
     if (given("halo")) tech.haloOfLayer.clear();   // --halo sets every layer's reach
     // a new model or HALO: check the captable again (notes a table that ends below the new HALO)
@@ -744,11 +745,14 @@ static void printModelSettings(const Tech& tech) {
         printf("  with CAP_ENV ON: per-um value at the ends = %s (SAMELAYER_END_CAPENV; first test, ends not studied under planes)\n",
                tech.stretchEndUsesLocalCapEnv ? "CAP_ENV's at each end (LOCAL)" : "unshielded (NONE)");
     groundOnlyCounted = tech.groundUncounted;
+    groundSectionSize = tech.groundSection;
     parallelWidthAtEdge = tech.parallelWidthAtEdge;
     if (tech.interlayerOn && tech.parallelWidthAtEdge) printf("Side-by-side inter-layer runs: width ratio at e = 0 (PARALLEL_WIDTH_AT_EDGE ON)\n");
     if (tech.groundOn)
         printf("Ground (substrate) capacitance: ON, model v3 (%s), mirror %s%s\n", tech.groundV3File.c_str(),
                tech.groundMirror ? "ON" : "OFF", tech.groundUncounted ? ", GROUND_UNCOUNTED ON (only metal pex couples to shields it)" : "");
+    if (tech.groundOn && tech.groundSection > 0)
+        printf("  GROUND_SECTION %g um: pieces longer than %g um get their shielding from %g um sections of themselves\n", tech.groundSection, 1.5 * tech.groundSection, tech.groundSection);
     else
         printf("Ground (substrate) capacitance: OFF\n");
     if (!tech.interlayerOn)

@@ -252,6 +252,7 @@ struct Tech {
     bool bruteCheckOn = true;   // --check=off: skip the brute-force double checks (they compare every shape with every other: too slow for a whole chip)
     bool parallelWidthAtEdge = true;   // PARALLEL_WIDTH_AT_EDGE (ON by default): side-by-side inter-layer runs take the width ratio at e = 0 (Interlayer.cpp)
     bool groundUncounted = true;   // GROUND_UNCOUNTED (ON by default): see GroundV3.cpp (only metal pex couples to shields the ground)
+    double groundSection = 0;      // GROUND_SECTION <um> (0 = off, the default): see GroundV3.cpp (ground shielding per section of a long piece)
     bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
     string crossingArmFile, crossingArmPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
     bool stretchEndsOn = false;       // SAMELAYER_END ON: extra coupling at the ends of same-layer facing stretches
@@ -700,6 +701,11 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.epsilonR;
         } else if (keyword == "FRINGE_FACTOR") {
             lineStream >> tech.fringeFactor;
+        } else if (keyword == "GROUND_SECTION") {   // GROUND_SECTION <um>: 0 = off
+            if (!(lineStream >> tech.groundSection) || tech.groundSection < 0) {
+                fprintf(stderr, "error: bad GROUND_SECTION line (expected GROUND_SECTION <um>, 0 = off): %s\n", line.c_str());
+                return false;
+            }
         } else if (keyword == "HALO") {   // HALO <um>  or  HALO <layer> <um>
             string first;
             lineStream >> first;

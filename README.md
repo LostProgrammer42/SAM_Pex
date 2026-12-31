@@ -88,6 +88,7 @@ Every option overrides the matching line in the tech file for this run only.
 | `--end-capenv=local\|none` | `SAMELAYER_END_CAPENV` | Only with `CAP_ENV ON`: the end term uses CAP_ENV's per-µm value at each end (`local`) or the unshielded value (`none`). |
 | `--ground=on\|off` | `GROUND` | Capacitance from each net to the substrate (`GROUND_V3_FILE`). It is worked out per connected piece of metal from its area, outline and corners, then reduced by the other metal around and below it. |
 | `--ground-uncounted=on\|off` | `GROUND_UNCOUNTED` | On by default (since Dec 29; a tech file without the line gets ON). On: the ground model only lets metal that SAMPEX counts coupling to (the layer just below or above, near the wire, and same-layer metal) reduce a wire's capacitance to the substrate. Metal it has no coupling term for (two or more layers away, or on the next layer but beside the wire) then no longer makes that capacitance disappear; it is kept as ground. Helps short wires near power rails, e.g. I/O stubs at the chip edge, on stacks with closely spaced layers (see "Sky130 stack" below). |
+| `--ground-section=<um>` | `GROUND_SECTION` | Off by default (0). A connected piece longer than 1.5 × this gets its shielding (how much of its substrate capacitance the metal around it removes) from sections of itself this long, instead of from its surroundings averaged over the whole piece. The ground model is fitted on 1-3 µm wires; on a long wire, a little metal at one place would otherwise reduce the ground of the whole wire. On the Sky130 tables, 3 (see "Sky130 stack"). CapBench windows are at most 5.4 µm, so it changes little there. |
 | `--ground-mirror=on\|off` | `GROUND_MIRROR` | What the ground model assumes lies past the edge of the layout. `on` treats it as mirror images of the layout, which suits a small window cut out of a bigger chip (like CapBench). `off` treats it as empty, which suits a whole chip. |
 | `--merge=on\|off` | `MERGE_FRAGMENTS` | Merges touching fragments of the same net's wire into one shape before extraction, so a wire split into pieces is treated as one. |
 | `--min-run=<um>` | `MIN_RUN` | Facing stretches shorter than this get no resistor cuts of their own (RC network only). 0 = off. |
@@ -168,6 +169,7 @@ GROUND_V3_FILE Ground_V3_Capbench.cfg
 GROUND ON
 GROUND_MIRROR ON     # ON for windows cut from a chip, OFF for a whole chip
 GROUND_UNCOUNTED ON  # default; only metal SAMPEX counts coupling to reduces the substrate capacitance
+GROUND_SECTION 0     # default (off); um: long pieces get their shielding per section (Sky130 tables: 3)
 ```
 
 **Resistance and wire handling**
@@ -297,10 +299,20 @@ tables (anchored ground fit with square-root features, crossing corner terms):
 | `CAP_ENV OFF`, `GROUND_UNCOUNTED OFF` | 26.0% | 13.5% | +3.3% | 33.7% | 18.9% | 46.5% |
 | `CAP_ENV ON`, `GROUND_UNCOUNTED OFF` | 38.0% | 23.5% | −2.4% | 40.8% | 14.5% | 64.0% |
 | `CAP_ENV ON`, `GROUND_UNCOUNTED ON`, `PARALLEL_WIDTH_AT_EDGE OFF` | 45.0% | 19.0% | +0.7% | 22.0% | 11.2% | 64.0% |
-| `CAP_ENV ON`, `GROUND_UNCOUNTED ON`, `PARALLEL_WIDTH_AT_EDGE ON` (current defaults + `--cap-env=on`) | 51.5% | 26.0% | −0.4% | 22.0% | 10.1% | 64.2% |
+| `CAP_ENV ON`, `GROUND_UNCOUNTED ON`, `PARALLEL_WIDTH_AT_EDGE ON` | 51.5% | 26.0% | −0.4% | 22.0% | 10.1% | 64.2% |
+| + `SAMELAYER_OUTER ON` (Dec 30), scorer fix below | 69.5% | 43.0% | −3.8% | 22.0% | 8.8% | 80.7% |
+| + ground table from a big substrate plate (Dec 31, `Ground_V3_Fit.py --big-box`) | 70.0% | 43.5% | −3.5% | 20.9% | 7.5% | 80.7% |
+| + `GROUND_SECTION 3` (Dec 31; current Sky130 tables + `--cap-env=on`) | 75.0% | 48.0% | −0.4% | 11.7% | 5.9% | 80.7% |
 
 Couplings: signal couplings above 5% of the net's total (n = 609). The tables made before the Dec 29 recalibration
 gave 15.0% / 15.0% / +1.6% / 51.6% / 25.6% / 36.9%.
+The last three rows are scored after the Dec 30 scorer fix (`Window_Vs_Fsv.py` now maps pin and port nodes of the SPEF
+to their nets); the rows above it were scored before. Dec 31: the ground model's isolated wire (the part of the
+substrate capacitance before any shielding) came from FastCap2 runs whose substrate plate was too small, so field past
+its edge was lost and isolated wires were 3-8% low against fsv; the Sky130 ground table now takes it from runs with a
+48 µm plate (`Ground/Ground_Iso_Big.py`). `GROUND_SECTION 3` mostly helps long wires and small nets (nets under 2 fF
+within 5%: 14.6% -> 32.3%; over 50 fF: 76.5% -> 88.2%); nets of 2-10 fF go from 64.2% to 49.3% within 5%: many are
+cell nets whose crossings are counted too high (+8-13%), which the missing ground hid (open).
 
 ## SPEF output (for timing)
 

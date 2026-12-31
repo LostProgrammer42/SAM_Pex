@@ -227,6 +227,10 @@ static vector<char> groundSkipNet;
 // term for (the near-miss and skip-layer cases): with this on, that share stays with ground instead of vanishing.
 // Off (default) = every layer below and the layer above inside the footprint, as the fit's studies measure it.
 static bool groundOnlyCounted = false;
+// GROUND_SECTION (Dec 31): a piece longer than 1.5 x this (um) gets its shielding factor from T x T sections of itself (0 = off).
+// The ground fit is on 1 - 3 um wires; one S from features averaged over a long piece lets a little metal anywhere along it
+// shield the whole piece (caravel wb_clk_i, 1,305 um: S 0.43 for the whole piece, ~0.70 for 30 um parts of it).
+static double groundSectionSize = 0;
 
 inline vector<double> computeGround(const GroundTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes,
                                       const ShapeFinder& findNearby, const Rect& die, bool mirror, int netCount, bool collectStats) {
@@ -314,6 +318,50 @@ inline vector<double> computeGround(const GroundTables& tables, const vector<Lay
             PieceFeatures feats = pieceFeatures(pieceRects, others, below, above, model.heightAboveSubstrate, model.minSpacing, tables.outlineStep);
             double isolatedFF = model.coefArea * feats.area + model.coefOutline * feats.outline + model.coefCorner * feats.convexCorners;
             double shield = shieldFactor(model, feats), pieceFF = isolatedFF * shield;
+            // GROUND_SECTION <um> (Dec 31; 0 = off, the default; --ground-section=um): the shielding factor S of a long piece
+            // from its own sections (T x T tiles, T ~ the fit's 1-3 um wires) instead of from features averaged over the whole
+            // piece; the piece's ground = its isolated value x the sections' S averaged with their isolated values as weights.
+            const double sectionSize = groundSectionSize;
+            Rect pieceBox{1e300, 1e300, -1e300, -1e300};
+            for (const Rect& r : pieceRects) { pieceBox.xMin = min(pieceBox.xMin, r.xMin); pieceBox.yMin = min(pieceBox.yMin, r.yMin); pieceBox.xMax = max(pieceBox.xMax, r.xMax); pieceBox.yMax = max(pieceBox.yMax, r.yMax); }
+            if (sectionSize > 0 && max(pieceBox.xMax - pieceBox.xMin, pieceBox.yMax - pieceBox.yMin) > 1.5 * sectionSize) {
+                double weightSum = 0, shieldSum = 0;
+                int nx = max(1, (int)ceil((pieceBox.xMax - pieceBox.xMin) / sectionSize - 1e-9)), ny = max(1, (int)ceil((pieceBox.yMax - pieceBox.yMin) / sectionSize - 1e-9));
+                double tx = (pieceBox.xMax - pieceBox.xMin) / nx, ty = (pieceBox.yMax - pieceBox.yMin) / ny;   // equal tiles of at most T
+                double h = model.heightAboveSubstrate;
+                for (int ix = 0; ix < nx; ++ix)
+                    for (int iy = 0; iy < ny; ++iy) {
+                        Rect tile{pieceBox.xMin + ix * tx, pieceBox.yMin + iy * ty, ix == nx - 1 ? pieceBox.xMax : pieceBox.xMin + (ix + 1) * tx, iy == ny - 1 ? pieceBox.yMax : pieceBox.yMin + (iy + 1) * ty};
+                        vector<Rect> secRects = clipRects(pieceRects, tile);
+                        if (secRects.empty()) continue;
+                        Rect secGrown{1e300, 1e300, -1e300, -1e300};
+                        for (const Rect& r : secRects) { Rect g = r.expanded(h); secGrown.xMin = min(secGrown.xMin, g.xMin); secGrown.yMin = min(secGrown.yMin, g.yMin); secGrown.xMax = max(secGrown.xMax, g.xMax); secGrown.yMax = max(secGrown.yMax, g.yMax); }
+                        vector<Rect> sOthers, sBelow, sAbove;
+                        for (int shapeId : memberIds) inCurrentPiece[shapeId] = 1;
+                        gatherMetal(layerIdx, secGrown, &inCurrentPiece, sOthers);
+                        for (int shapeId : memberIds) inCurrentPiece[shapeId] = 0;
+                        if (!groundOnlyCounted) {
+                            for (int belowLayer = 0; belowLayer < layerIdx; ++belowLayer) gatherMetal(belowLayer, secGrown, nullptr, sBelow);
+                            if (layerIdx + 1 < layerCount) gatherMetal(layerIdx + 1, secGrown, nullptr, sAbove);
+                        } else {
+                            auto keepNearSec = [&](vector<Rect>& rects, double reach) {
+                                vector<Rect> kept;
+                                for (const Rect& rect : rects)
+                                    for (const Rect& own : secRects) {
+                                        Rect near = own.expanded(reach);
+                                        if (rect.xMin < near.xMax && rect.xMax > near.xMin && rect.yMin < near.yMax && rect.yMax > near.yMin) { kept.push_back(rect); break; }
+                                    }
+                                rects.swap(kept);
+                            };
+                            if (layerIdx > 0) { gatherMetal(layerIdx - 1, secGrown, nullptr, sBelow); keepNearSec(sBelow, layers[layerIdx].zBottom - (layers[layerIdx - 1].zBottom + layers[layerIdx - 1].thickness)); }
+                            if (layerIdx + 1 < layerCount) { gatherMetal(layerIdx + 1, secGrown, nullptr, sAbove); keepNearSec(sAbove, layers[layerIdx + 1].zBottom - (layers[layerIdx].zBottom + layers[layerIdx].thickness)); }
+                        }
+                        PieceFeatures sf = pieceFeatures(secRects, sOthers, sBelow, sAbove, h, model.minSpacing, tables.outlineStep);
+                        double w = model.coefArea * sf.area + model.coefOutline * sf.outline + model.coefCorner * sf.convexCorners;
+                        weightSum += w; shieldSum += w * shieldFactor(model, sf);
+                    }
+                if (weightSum > 0) { shield = shieldSum / weightSum; pieceFF = isolatedFF * shield; }
+            }
             int net = shapes[memberIds[0]].net;
             if (net >= 0 && net < netCount) groundOfNet[net] += pieceFF;
             if (collectStats) { ++groundStats.pieceCount; groundStats.totalFF += pieceFF; groundStats.isolatedFF += isolatedFF; }
