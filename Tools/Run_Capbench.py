@@ -47,7 +47,7 @@ def run_window(task):
         Gds_To_Def.convert_routed(os.path.join(d, "def", w + ".def"), a.gds_mode[0], a.gds_mode[1], a.gds_mode[2:], df)
     else:
         Cap3d_To_Def.to_def(os.path.join(d, "cap3d", w + ".cap3d"), df, w)
-    cmd = [a.pex, df, a.tech, sx, f"--cap-env={a.cap_env}"] + ([f"--interlayer={a.interlayer}"] if a.interlayer else []) + ([f"--arm={a.arm}"] if a.arm else []) + ([f"--dedup={a.dedup}"] if a.dedup else []) + ([f"--halo={a.halo}"] if a.halo else []) + ([f"--ends={a.ends}"] if a.ends else []) + ([f"--end-env={a.end_env}"] if a.end_env else []) + ([f"--ground={a.ground}"] if a.ground else []) + ([f"--ground-mirror={a.ground_mirror}"] if a.ground_mirror else []) + ([f"--ground-uncounted={a.ground_uncounted}"] if a.ground_uncounted else []) + ([f"--parallel-width-at-edge={a.parallel_width_at_edge}"] if a.parallel_width_at_edge else []) + ([f"--samelayer-outer={a.samelayer_outer}"] if a.samelayer_outer else []) + ([f"--end-capenv={a.end_capenv}"] if a.end_capenv else []) + ([f"--ground-section={a.ground_section}"] if a.ground_section is not None else [])
+    cmd = [a.pex, df, a.tech, sx, f"--cap-env={a.cap_env}"] + ([f"--interlayer={a.interlayer}"] if a.interlayer else []) + ([f"--arm={a.arm}"] if a.arm else []) + ([f"--dedup={a.dedup}"] if a.dedup else []) + ([f"--halo={a.halo}"] if a.halo else []) + ([f"--ends={a.ends}"] if a.ends else []) + ([f"--end-env={a.end_env}"] if a.end_env else []) + ([f"--ground={a.ground}"] if a.ground else []) + ([f"--ground-mirror={a.ground_mirror}"] if a.ground_mirror else []) + ([f"--ground-uncounted={a.ground_uncounted}"] if a.ground_uncounted else []) + ([f"--parallel-width-at-edge={a.parallel_width_at_edge}"] if a.parallel_width_at_edge else []) + ([f"--samelayer-outer={a.samelayer_outer}"] if a.samelayer_outer else []) + ([f"--end-facing={a.end_facing}"] if a.end_facing else []) + ([f"--third-layer={a.third_layer}"] if a.third_layer else []) + ([f"--long-arm={a.long_arm}"] if a.long_arm else []) + ([f"--end-capenv={a.end_capenv}"] if a.end_capenv else []) + ([f"--ground-section={a.ground_section}"] if a.ground_section is not None else [])
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0 or not os.path.exists(sx):
         return dict(window=w, error=(p.stderr or p.stdout)[-400:])
@@ -146,6 +146,9 @@ if __name__ == "__main__":
     ap.add_argument("--ground-uncounted", default=None, choices=("on", "off"), help="GROUND_UNCOUNTED; default: as in the tech file")
     ap.add_argument("--ground-section", default=None, type=float, metavar="UM", help="GROUND_SECTION (um, 0 = off); default: as in the tech file")
     ap.add_argument("--parallel-width-at-edge", default=None, choices=("on", "off"), help="PARALLEL_WIDTH_AT_EDGE; default: as in the tech file")
+    ap.add_argument("--end-facing", default=None, choices=("on", "off"), help="SAMELAYER_END_FACING; default: as in the tech file")
+    ap.add_argument("--third-layer", default=None, choices=("on", "off"), help="INTERLAYER_THIRD (needs INTERLAYER_THIRD_FILE in the tech file); default: as in the tech file")
+    ap.add_argument("--long-arm", default=None, choices=("on", "off"), help="INTERLAYER_LONGARM (needs INTERLAYER_LONGARM_FILE in the tech file); default: as in the tech file")
     ap.add_argument("--samelayer-outer", default=None, choices=("on", "off"), help="SAMELAYER_OUTER (needs SAMELAYER_OUTER_FILE in the tech file); default: as in the tech file")
     ap.add_argument("--dedup", default=None, choices=("on", "off"),
                     help="override INTERLAYER_DEDUP of the tech file (one crossing value per spot)")

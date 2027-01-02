@@ -1,9 +1,10 @@
 # SAMPEX
 
-![version](https://img.shields.io/badge/version-1.1-blue)
+![version](https://img.shields.io/badge/version-2.0-blue)
+![status](https://img.shields.io/badge/status-V2-green)
 ![C++](https://img.shields.io/badge/C%2B%2B-17-00599C)
 ![Python](https://img.shields.io/badge/python-3.11-3776AB)
-![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-9.1%25%20mean%20error-brightgreen)
+![CapBench routed nets](https://img.shields.io/badge/CapBench%20routed%20nets-7.8%25%20mean%20error-brightgreen)
 ![speed](https://img.shields.io/badge/speed-13%20ms%20per%20window-informational)
 
 SAMPEX is a fast parasitic capacitance extractor. It reads a DEF layout and a tech file, and writes the
@@ -90,6 +91,9 @@ Every option overrides the matching line in the tech file for this run only.
 | `--dedup=on\|off` | `INTERLAYER_DEDUP` | Counts each crossing spot once. Without it, a via pad on a wire end or a sliver of overlapping shapes can be counted several times. Needs `INTERLAYER ON`. |
 | `--ends=on\|off` | `SAMELAYER_END` | Adds the extra coupling at the two ends of a same-layer facing stretch. The field wraps around the end of the shorter wire, so the coupling there is more than the per-µm value. |
 | `--end-env=on\|off` | `SAMELAYER_END_ENV` | Scales each end by its surroundings: metal continuing past the end, and a neighbour on the far side. Only matters with `SAMELAYER_END ON`. |
+| `--end-facing=on\|off` | `SAMELAYER_END_FACING` | V2. The end term also shrinks for metal of the longer wire's own net in front of the shorter wire's tip, as in comb-shaped cells. Needs `SAMELAYER_END_ENV ON`. Off when the line is missing. |
+| `--third-layer=on\|off` | `INTERLAYER_THIRD` | V2. Crossings reduced for metal on the layer below the lower wire or above the upper wire; see *Metal below and above a crossing*. Needs `INTERLAYER_THIRD_FILE`. Off when the line is missing. |
+| `--long-arm=on\|off` | `INTERLAYER_LONGARM` | V2. Crossings of wires longer than the crossing table's 8 µm couple more. Needs `INTERLAYER_LONGARM_FILE`. Past the table's longest wire (32 µm) the last row is kept; `--long-arm-extend=on` (`INTERLAYER_LONGARM_EXTEND`) continues it in log(length). Off when the line is missing. |
 | `--cap-env=on\|off` | `CAP_ENV` | Older same-layer model that also looks at metal above and below and at metal in the gap. Off by default: on CapBench it is less accurate than the default. |
 | `--end-capenv=local\|none` | `SAMELAYER_END_CAPENV` | Only with `CAP_ENV ON`: the end term uses CAP_ENV's per-µm value at each end (`local`) or the unshielded value (`none`). |
 | `--ground=on\|off` | `GROUND` | Capacitance from each net to the substrate (`GROUND_V3_FILE`). It is worked out per connected piece of metal from its area, outline and corners, then reduced by the other metal around and below it. |
@@ -130,6 +134,7 @@ DENSITY_WINDOW 1.0                    # CAP_ENV only: length over which metal de
 SAMELAYER_END_FILE Endtable_Capbench.cfg
 SAMELAYER_END ON                      # extra coupling at stretch ends
 SAMELAYER_END_ENV ON                  # ends scaled by their surroundings
+SAMELAYER_END_FACING ON               # V2: also by the longer wire's own net in front of the tip; off when missing
 SAMELAYER_OUTER_FILE Outer_Sky130.cfg # factors for metal on the wires' outer sides (Outer_Study.py)
 SAMELAYER_OUTER ON                    # off when the line is missing
 ```
@@ -166,7 +171,24 @@ INTERLAYER_ARM_FILE Interlayer_Arm_Capbench.cfg  # arm-length factors
 INTERLAYER_ARM ON
 INTERLAYER_DEDUP ON
 PARALLEL_WIDTH_AT_EDGE ON  # default; side-by-side runs: width correction at zero gap
+INTERLAYER_THIRD_FILE Third_Layer_Sky130.cfg     # V2: metal below / above a crossing; off when missing
+INTERLAYER_THIRD ON
+INTERLAYER_LONGARM_FILE Long_Arm_Sky130.cfg      # V2: crossings of wires longer than 8 um; off when missing
+INTERLAYER_LONGARM ON
 ```
+
+**Metal below and above a crossing (`INTERLAYER_THIRD`, V2)**
+
+The crossing table is solved with nothing below the lower wire (A) or above the upper wire (B). Metal there takes part
+of the crossing's field. How much depends mostly on whether the wires already have same-layer neighbours: for met1-met2
+over a li1 plane, a lone crossing loses 37%, one with neighbours 4 spacings away beside met2 only 26%, beside met1 only
+8%, and on all sides 5%. Short wires lose less too. For each of the two sides pex takes off
+
+`KX × (C_open − C0) × a(A's neighbours) × b(B's neighbours) × r(A's arms) × r(B's arms) × E(metal density within 2 µm)`
+
+after the crossing's arm factor. Every factor comes from the table: `SIDEA` / `SIDEB` rows (gap in minimum spacings),
+`ARMA` / `ARMB` rows (arm length in µm) and `E` rows (density). The table comes from `Crossings/Third_Layer_Env_Study.py`
+(264 FastCap2 solves) and `Third_Layer_Study.py`. On the 84 solved settings it does not use, it is 2.5% off on average (worst 7%).
 
 **Ground (substrate)**
 
@@ -276,7 +298,7 @@ python3 Tools/Run_Capbench.py --dir <capbench>/small --jobs 4 --out Runs/My_Run
 | `--lef-mode TECH_LEF CELL_LEF` | Post-route mode: routed DEF plus cell LEFs |
 | `--gds-mode LAYER_MAP TECH_LEF CELL_GDS ...` | Full geometry from the routed DEF plus cell GDS (`Gds_To_Def.py`), e.g. `--gds-mode Tools/Layer_Maps/Gds_Sky130.cfg Libraries/Sky130_Fd_Sc_Hd/tech/sky130_fd_sc_hd.tlef Libraries/Sky130_Fd_Sc_Hd/cells` |
 | `--keep` | Keep each window's DEF and `.sampex` |
-| `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror`, `--ground-uncounted`, `--ground-section`, `--parallel-width-at-edge`, `--samelayer-outer` | Passed on to pex, as in Options |
+| `--interlayer`, `--arm`, `--dedup`, `--halo`, `--ends`, `--end-env`, `--cap-env`, `--end-capenv`, `--ground`, `--ground-mirror`, `--ground-uncounted`, `--ground-section`, `--parallel-width-at-edge`, `--samelayer-outer`, `--end-facing`, `--third-layer`, `--long-arm` | Passed on to pex, as in Options |
 | `--out` | Output folder |
 
 - **Output:** `<out>/summary.txt`, `nets.csv` (one row per net) and `pairs.csv` (one row per net pair).
@@ -308,17 +330,26 @@ tables (anchored ground fit with square-root features, crossing corner terms):
 | `CAP_ENV ON`, `GROUND_UNCOUNTED ON`, `PARALLEL_WIDTH_AT_EDGE ON` | 51.5% | 26.0% | −0.4% | 22.0% | 10.1% | 64.2% |
 | + `SAMELAYER_OUTER ON` (Dec 30), scorer fix below | 69.5% | 43.0% | −3.8% | 22.0% | 8.8% | 80.7% |
 | + ground table from a big substrate plate (Dec 31, `Ground_V3_Fit.py --big-box`) | 70.0% | 43.5% | −3.5% | 20.9% | 7.5% | 80.7% |
-| + `GROUND_SECTION 3` (Dec 31; current Sky130 tables + `--cap-env=on`) | 75.0% | 48.0% | −0.4% | 11.7% | 5.9% | 80.7% |
+| + `GROUND_SECTION 3` (Dec 31) | 75.0% | 48.0% | −0.4% | 11.7% | 5.9% | 80.7% |
+| + `INTERLAYER_THIRD ON` (V2) | 77.5% | 50.5% | −3.1% | 11.5% | 5.5% | 82.1% |
+| + `SAMELAYER_END_FACING ON` (V2) | 82.5% | 54.0% | −3.5% | 11.5% | 5.4% | 82.1% |
+| + `INTERLAYER_LONGARM ON` (V2: current Sky130 tables + `--cap-env=on`) | 83.0% | 55.0% | −2.1% | 8.4% | 4.9% | 82.1% |
 
 Couplings: signal couplings above 5% of the net's total (n = 609). The tables made before the Dec 29 recalibration
 gave 15.0% / 15.0% / +1.6% / 51.6% / 25.6% / 36.9%.
-The last three rows are scored after the Dec 30 scorer fix (`Window_Vs_Fsv.py` now maps pin and port nodes of the SPEF
+The rows from `SAMELAYER_OUTER` on are scored after the Dec 30 scorer fix (`Window_Vs_Fsv.py` now maps pin and port nodes of the SPEF
 to their nets); the rows above it were scored before. Dec 31: the ground model's isolated wire (the part of the
 substrate capacitance before any shielding) came from FastCap2 runs whose substrate plate was too small, so field past
 its edge was lost and isolated wires were 3-8% low against fsv; the Sky130 ground table now takes it from runs with a
 48 µm plate (`Ground/Ground_Iso_Big.py`). `GROUND_SECTION 3` mostly helps long wires and small nets (nets under 2 fF
 within 5%: 14.6% -> 32.3%; over 50 fF: 76.5% -> 88.2%); nets of 2-10 fF go from 64.2% to 49.3% within 5%: many are
-cell nets whose crossings are counted too high (+8-13%), which the missing ground hid (open).
+cell nets whose crossings are counted too high (+8-13%), which the missing ground hid (V2 brings them to 76.1%).
+
+These 200 nets are also the ones the problems were found on, so V2 was scored on fresh ones too (Jan 1: seed 2, the 164 of
+200 sampled nets that are not in the table above, same settings): within 5% or 0.1 fF 70.7% -> 79.9%, within 5% 42.1% -> 50.0%,
+90th percentile 11.8% -> 8.4%, mean error 6.2% -> 5.0% (before V2 -> V2).
+Still open in V2: nets under 2 fF are mostly 5-13% low (27% within 5%; 32% before V2), and nets of comb-shaped output cells 5-9%
+high (wires seen through the narrow slots between fingers are counted too strongly).
 
 ## SPEF output (for timing)
 
@@ -391,7 +422,8 @@ this folder; see Calibration.
 
 ## Tables
 
-The tables in `Tables/` are for the CapBench Sky130HD metal stack. For another process, make your own with the
+The tables in `Tables/` are for the CapBench Sky130HD metal stack; those in `Tables/Sky130/` are for the real SkyWater 130
+stack (see *Sky130 stack*). For another process, make your own with the
 calibration below.
 
 ## Calibration: tables for your own process
@@ -501,6 +533,10 @@ What happens, in order:
    studies). Logs go to `Results/<Name>/Logs/`.
 2. **Write.** `Captable_<Name>.cfg`, `Interlayer_<Name>.cfg`, `Interlayer_Arm_<Name>.cfg`, `Endtable_<Name>.cfg`,
    `Outer_<Name>.cfg`, `Ground_V3_<Name>.cfg` and `Tech_<Name>.cfg`.
+   Four more studies are run by hand, because they are only needed for V2's extra terms: `Crossings/Third_Layer_Study.py`
+   and `Third_Layer_Env_Study.py` (`Third_Layer_<Name>.cfg`), `Crossings/Long_Arm_Study.py` (`Long_Arm_<Name>.cfg`), and
+   `Ground/Ground_Iso_Big.py` for a better ground table. When their results are in `Results/<Name>/`, this step uses them and turns their
+   terms on in the tech file; otherwise it says which one is left out.
 3. **Self-check.** Cases that are not table points (widths and spacings between the grid points) are solved in
    FastCap2 and extracted by pex with the new tech file. The result is in `Results/<Name>/Self_Check.txt`.
 4. **Cost.** Solves and solver CPU hours spent.

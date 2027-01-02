@@ -259,6 +259,12 @@ struct Tech {
     string stretchEndFile, stretchEndPath;  // SAMELAYER_END_FILE, resolved like INTERLAYER_FILE
     bool samelayerOuterOn = false;   // SAMELAYER_OUTER ON: same-layer pairs scaled for metal on the wires' outer sides (Outer.cpp)
     string samelayerOuterFile, samelayerOuterPath;  // SAMELAYER_OUTER_FILE, resolved like INTERLAYER_FILE
+    bool thirdLayerOn = false;   // INTERLAYER_THIRD ON: crossings reduced for metal below / above them (Interlayer.cpp)
+    string thirdLayerFile, thirdLayerPath;   // INTERLAYER_THIRD_FILE, resolved like INTERLAYER_FILE
+    bool longArmOn = false;      // INTERLAYER_LONGARM ON: crossings of wires longer than the crossing table's (Interlayer.cpp)
+    bool longArmExtend = false;  // INTERLAYER_LONGARM_EXTEND ON: past the table's longest wire, extend in log(length); OFF (default, Dec 31): hold the longest row
+    string longArmFile, longArmPath;   // INTERLAYER_LONGARM_FILE, resolved like INTERLAYER_FILE
+    bool stretchEndFacingOn = false; // SAMELAYER_END_FACING ON: metal of the net that goes on also counts when it faces the fingertip (needs SAMELAYER_END_ENV)
     bool stretchEndEnvOn = false;    // SAMELAYER_END_ENV ON: v2, the ends' surroundings (ENDINLINE / ENDFAR in the end table)
     bool stretchEndUsesLocalCapEnv = true;  // SAMELAYER_END_CAPENV LOCAL|NONE: with CAP_ENV ON, the ends use CAP_ENV's per-um value
                                  // at each end (LOCAL) or the unshielded one (NONE)
@@ -398,6 +404,16 @@ inline bool loadCaptable(const string& path, Tech& tech) {
         tech.crossingArmPath = tech.crossingArmFile;
         size_t lastSlash = path.find_last_of("/\\");
         if (tech.crossingArmPath[0] != '/' && lastSlash != string::npos) tech.crossingArmPath = path.substr(0, lastSlash + 1) + tech.crossingArmPath;
+    }
+    if (!tech.longArmFile.empty()) {
+        tech.longArmPath = tech.longArmFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.longArmPath[0] != '/' && lastSlash != string::npos) tech.longArmPath = path.substr(0, lastSlash + 1) + tech.longArmPath;
+    }
+    if (!tech.thirdLayerFile.empty()) {
+        tech.thirdLayerPath = tech.thirdLayerFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.thirdLayerPath[0] != '/' && lastSlash != string::npos) tech.thirdLayerPath = path.substr(0, lastSlash + 1) + tech.thirdLayerPath;
     }
     if (!tech.samelayerOuterFile.empty()) {
         tech.samelayerOuterPath = tech.samelayerOuterFile;
@@ -653,6 +669,10 @@ inline bool Tech::*onOffKeywordFlag(const string& keyword) {
         {"MERGE_FRAGMENTS", &Tech::mergeFragmentsOn},
         {"CAP_ENV", &Tech::capEnvOn},
         {"SAMELAYER_END_ENV", &Tech::stretchEndEnvOn},
+        {"SAMELAYER_END_FACING", &Tech::stretchEndFacingOn},
+        {"INTERLAYER_THIRD", &Tech::thirdLayerOn},
+        {"INTERLAYER_LONGARM", &Tech::longArmOn},
+        {"INTERLAYER_LONGARM_EXTEND", &Tech::longArmExtend},
         {"SAMELAYER_END", &Tech::stretchEndsOn},
         {"GROUND", &Tech::groundOn},
         {"INTERLAYER_DEDUP", &Tech::crossingDedupOn},
@@ -701,6 +721,10 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.epsilonR;
         } else if (keyword == "FRINGE_FACTOR") {
             lineStream >> tech.fringeFactor;
+        } else if (keyword == "INTERLAYER_LONGARM_FILE") {
+            lineStream >> tech.longArmFile;
+        } else if (keyword == "INTERLAYER_THIRD_FILE") {
+            lineStream >> tech.thirdLayerFile;
         } else if (keyword == "GROUND_SECTION") {   // GROUND_SECTION <um>: 0 = off
             if (!(lineStream >> tech.groundSection) || tech.groundSection < 0) {
                 fprintf(stderr, "error: bad GROUND_SECTION line (expected GROUND_SECTION <um>, 0 = off): %s\n", line.c_str());

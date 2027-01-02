@@ -283,7 +283,7 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                     perUmAtEnds[0] = firstPiece->runEnd > firstPiece->runStart ? firstPiece->capFF / (firstPiece->runEnd - firstPiece->runStart) : 0;
                     perUmAtEnds[1] = lastPiece->runEnd > lastPiece->runStart ? lastPiece->capFF / (lastPiece->runEnd - lastPiece->runStart) : 0;
                 }
-                addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, perUmAtEnds);
+                addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, perUmAtEnds, tech.stretchEndFacingOn);
             }
         } else {   // today's model: C spread evenly over the clear intervals
             double clearTotal = 0;
@@ -295,7 +295,7 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                 geom.pieces.push_back(piece);
             }
             if (tech.stretchEndsOn && coupling.sidewallFF > 0 && geom.runLengthOrArea > 0)   // ends of the facing stretch (SAMELAYER_END)
-                addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn);
+                addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, nullptr, tech.stretchEndFacingOn);
         }
     }
     if (tech.samelayerOuterOn && coupling.sidewallFF > 0) {     // metal on the wires' outer sides (Outer.cpp)
@@ -573,7 +573,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
     "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] [--ground-uncounted=on|off] "
-    "[--end-capenv=local|none] [--halo=um] [--ground-section=um] [--ends=on|off] [--end-env=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
+    "[--end-capenv=local|none] [--halo=um] [--ground-section=um] [--ends=on|off] [--end-env=on|off] [--end-facing=on|off] [--third-layer=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
 
 // The on/off options and the Tech switch each one sets.
 struct OnOffOption {
@@ -583,7 +583,7 @@ struct OnOffOption {
 static const OnOffOption ON_OFF_OPTIONS[] = {
     {"merge", &Tech::mergeFragmentsOn},     {"cap-env", &Tech::capEnvOn},        {"interlayer", &Tech::interlayerOn},
     {"arm", &Tech::crossingArmOn},          {"dedup", &Tech::crossingDedupOn},   {"ground", &Tech::groundOn},
-    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"parallel-width-at-edge", &Tech::parallelWidthAtEdge}, {"samelayer-outer", &Tech::samelayerOuterOn}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn},
+    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"parallel-width-at-edge", &Tech::parallelWidthAtEdge}, {"samelayer-outer", &Tech::samelayerOuterOn}, {"third-layer", &Tech::thirdLayerOn}, {"long-arm", &Tech::longArmOn}, {"long-arm-extend", &Tech::longArmExtend}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn}, {"end-facing", &Tech::stretchEndFacingOn},
     {"check", &Tech::bruteCheckOn},
 };
 // The options that take another kind of value.
@@ -711,6 +711,13 @@ static bool loadModelTables(Tech& tech) {
         }
         if (!loadOuterTable(tech.samelayerOuterPath, tech.layers, outerTables)) return false;
         printf("Same-layer outer sides (SAMELAYER_OUTER): ON (%s)\n", tech.samelayerOuterFile.c_str());
+    if (interlayerTables.longArmOn)
+        printf("Crossings of long wires (INTERLAYER_LONGARM): ON (%s, %zu layer pairs); past the table's longest wire: %s\n",
+               tech.longArmFile.c_str(), interlayerTables.longArm.size(),
+               interlayerTables.longArmExtend ? "extended in log(length) (INTERLAYER_LONGARM_EXTEND ON)" : "held at the longest row (INTERLAYER_LONGARM_EXTEND OFF, default)");
+    if (interlayerTables.thirdOn)
+        printf("Crossings over / under third-layer metal (INTERLAYER_THIRD): ON (%s, %zu layer pairs, density within %g um)\n",
+               tech.thirdLayerFile.c_str(), interlayerTables.third.size(), interlayerTables.thirdRadius);
     }
     if (tech.interlayerOn && tech.crossingArmOn) {
         if (tech.crossingArmPath.empty()) {
@@ -719,6 +726,23 @@ static bool loadModelTables(Tech& tech) {
         }
         if (!loadInterlayerArm(tech.crossingArmPath, tech.layers, interlayerTables)) return false;
         interlayerTables.armOn = true;
+    }
+    if (tech.interlayerOn && tech.longArmOn) {
+        if (tech.longArmPath.empty()) {
+            fprintf(stderr, "error: INTERLAYER_LONGARM ON needs an INTERLAYER_LONGARM_FILE line in the tech file\n");
+            return false;
+        }
+        if (!loadInterlayerLongArm(tech.longArmPath, tech.layers, interlayerTables)) return false;
+        interlayerTables.longArmOn = true;
+        interlayerTables.longArmExtend = tech.longArmExtend;
+    }
+    if (tech.interlayerOn && tech.thirdLayerOn) {
+        if (tech.thirdLayerPath.empty()) {
+            fprintf(stderr, "error: INTERLAYER_THIRD ON needs an INTERLAYER_THIRD_FILE line in the tech file\n");
+            return false;
+        }
+        if (!loadInterlayerThird(tech.thirdLayerPath, tech.layers, interlayerTables)) return false;
+        interlayerTables.thirdOn = true;
     }
     if (tech.capEnvOn && !tech.useCaptable) {
         fprintf(stderr, "error: CAP_ENV ON needs COUPLING_MODEL TABLE (the v1 captable)\n");
@@ -740,7 +764,7 @@ static void printModelSettings(const Tech& tech) {
         printf("Crossing arm factors: %s\n", interlayerTables.armOn ? ("ON (" + tech.crossingArmFile + ")").c_str() : "OFF");
     if (tech.interlayerOn) printf("Duplicate crossings (INTERLAYER_DEDUP): %s\n", tech.crossingDedupOn ? "ON" : "OFF");
     printf("Same-layer stretch ends (SAMELAYER_END): %s%s\n", tech.stretchEndsOn ? ("ON (" + tech.stretchEndFile + ")").c_str() : "OFF",
-           tech.stretchEndsOn ? (tech.stretchEndEnvOn ? ", surroundings (SAMELAYER_END_ENV) ON" : ", surroundings OFF (v1)") : "");
+           tech.stretchEndsOn ? (tech.stretchEndEnvOn ? (tech.stretchEndFacingOn ? ", surroundings (SAMELAYER_END_ENV) ON, facing metal (SAMELAYER_END_FACING) ON" : ", surroundings (SAMELAYER_END_ENV) ON") : ", surroundings OFF (v1)") : "");
     if (tech.stretchEndsOn && tech.capEnvOn)
         printf("  with CAP_ENV ON: per-um value at the ends = %s (SAMELAYER_END_CAPENV; first test, ends not studied under planes)\n",
                tech.stretchEndUsesLocalCapEnv ? "CAP_ENV's at each end (LOCAL)" : "unshielded (NONE)");
@@ -753,7 +777,7 @@ static void printModelSettings(const Tech& tech) {
                tech.groundMirror ? "ON" : "OFF", tech.groundUncounted ? ", GROUND_UNCOUNTED ON (only metal pex couples to shields it)" : "");
     if (tech.groundOn && tech.groundSection > 0)
         printf("  GROUND_SECTION %g um: pieces longer than %g um get their shielding from %g um sections of themselves\n", tech.groundSection, 1.5 * tech.groundSection, tech.groundSection);
-    else
+    if (!tech.groundOn)
         printf("Ground (substrate) capacitance: OFF\n");
     if (!tech.interlayerOn)
         printf("Inter-layer coupling: eps*area/gap (INTERLAYER OFF)\n");
@@ -972,6 +996,22 @@ int main(int argc, char** argv) {
     bool allChecksPass = !tech.bruteCheckOn || sameCouplings(couplings, bruteCouplings);
     allChecksPass = checkGroundAgainstBruteForce(tech, design) && allChecksPass;
     printModelStats(tech);
+    if (interlayerTables.longArmOn && longArmStats.crossings) {
+        printf("Long-wire factor at crossings: %ld crossings, %ld with a wire past the table's %g um, mean factor %.3f (tree + brute)\n",
+               longArmStats.crossings, longArmStats.longer, interlayerTables.longArm.begin()->second.refLength, longArmStats.sumFactor / longArmStats.crossings);
+        if (longArmStats.extended)
+            fprintf(stderr, "warning: %ld crossings have wires longer than the long-wire table's longest (%g um, the FastCap2 study): "
+                    "their factor was extended in log(length) past the study, which is not solved there (longest wire %.1f um, "
+                    "largest factor %.3f).  INTERLAYER_LONGARM_EXTEND OFF (or --long-arm-extend=off) holds the longest row instead.\n",
+                    longArmStats.extended, interlayerTables.longArmMaxLength, longArmStats.maxLength, longArmStats.maxFactor);
+        if (longArmStats.held)
+            printf("  %ld crossings have wires longer than the table's longest (%g um, longest %.1f um): held at that row "
+                   "(INTERLAYER_LONGARM_EXTEND ON extends in log(length) instead)\n",
+                   longArmStats.held, interlayerTables.longArmMaxLength, longArmStats.maxLength);
+    }
+    if (interlayerTables.thirdOn && thirdStats.crossings)
+        printf("Third-layer metal at crossings: %ld crossings, %ld reduced, mean factor %.3f (tree + brute)\n",
+               thirdStats.crossings, thirdStats.touched, thirdStats.sumFactor / thirdStats.crossings);
     if (tech.bruteCheckOn) printf("\nValidation vs brute force: %s\n", allChecksPass ? "PASS (identical)" : "FAIL (mismatch!)");
     else printf("\nValidation vs brute force: skipped (--check=off)\n");
     printf("  candidate pairs evaluated: tree=%ld  brute=%ld\n", treeCandidateCount, bruteCandidateCount);

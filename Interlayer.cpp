@@ -122,6 +122,21 @@ struct InterlayerTables {
     map<pair<int, int>, ParallelTable> parallel;
     bool loaded = false;
     bool armOn = false;                   // INTERLAYER_ARM ON and the arm file loaded
+    // INTERLAYER_THIRD (Dec 31): metal on the layer below the lower wire / above the upper wire of a crossing
+    struct ThirdSide {
+        bool loaded = false;
+        double planeShare = 0;                              // KX: share of the open crossing's fringe part (C - C0) a plane takes
+        vector<pair<double, double>> bySideGap[2], byArm[2], effectByDensity;   // [wire A / B]: rows (gap in min spacings, share), (arm um, share)
+    };
+    map<pair<int, int>, array<ThirdSide, 2>> third;   // (lower, upper) -> [0] below, [1] above
+    double thirdRadius = 2.0;                          // um around the crossing where the third-layer metal is measured
+    bool thirdOn = false;
+    // INTERLAYER_LONGARM (Dec 31): crossings of wires longer than the crossing table's 8 um wires
+    struct LongArmEnv { double gapMult = 0; int depth = 0; vector<array<double, 4>> rows; };   // rows: L, fA, fB, fBoth
+    struct LongArmTable { double refLength = 8; vector<LongArmEnv> envs; };
+    map<pair<int, int>, LongArmTable> longArm;
+    bool longArmOn = false, longArmExtend = false;
+    double longArmMaxLength = 0;   // the longest wire in the table (for the warning)
 };
 
 double PsiGrid::valueAt(double gapA, double gapB) const {
@@ -647,6 +662,277 @@ static double crossingArmFactor(const CrossingTable& table, const vector<Shape>&
     return factor;
 }
 
+// INTERLAYER_THIRD_FILE (Dec 31; Cap_Table_Generator/Crossings/Third_Layer_Env_Study.py --write):
+//   RADIUS <um>                                   optional: the square around the crossing where density is measured
+//   THIRD <lower layer> <upper layer> BELOW|ABOVE
+//     KX <k>                                      share of the open crossing's fringe part (C - C0) that a plane there takes
+//     SIDEA|SIDEB <gap> <share>                   rows: how much of that is left with same-layer neighbours <gap> minimum
+//                                                 spacings away on both sides of the lower (A) / upper (B) wire; open = 1
+//     ARMA|ARMB <um> <share>                      rows: ... with both arms of A / B only <um> long
+//     E <density> <effect>                        rows: how much of the plane's effect metal of that density has
+//   END
+// taken = KX * (C_open - C0) * mean over A's two sides * mean over B's * mean over A's two arms * mean over B's * E(density)
+// taken off the crossing's coupling after its arm factor.  Why: a crossing whose wires already have same-layer
+// neighbours, or stop just past the crossing, has little far-reaching field left for the third layer to take.
+inline bool loadInterlayerThird(const string& path, const vector<Layer>& layers, InterlayerTables& tables) {
+    ifstream in(path);
+    if (!in) { fprintf(stderr, "error: cannot open %s\n", path.c_str()); return false; }
+    auto layerIndex = [&](const string& name) { for (size_t i = 0; i < layers.size(); ++i) if (layers[i].name == name) return (int)i; return -1; };
+    InterlayerTables::ThirdSide* cur = nullptr;
+    string line; int lineNo = 0;
+    auto fail = [&](const string& why) { fprintf(stderr, "error: %s line %d: %s\n", path.c_str(), lineNo, why.c_str()); return false; };
+    while (getline(in, line)) {
+        ++lineNo;
+        size_t hash = line.find('#'); if (hash != string::npos) line = line.substr(0, hash);
+        istringstream ls(line); string kw;
+        if (!(ls >> kw)) continue;
+        if (kw == "RADIUS") { if (!(ls >> tables.thirdRadius) || tables.thirdRadius <= 0) return fail("expected: RADIUS <um>"); }
+        else if (kw == "THIRD") {
+            if (cur) return fail("THIRD inside a THIRD block (missing END)");
+            string lo, hi, where;
+            if (!(ls >> lo >> hi >> where) || (where != "BELOW" && where != "ABOVE")) return fail("expected: THIRD <lower> <upper> BELOW|ABOVE");
+            int a = layerIndex(lo), b = layerIndex(hi);
+            if (a < 0 || b < 0) return fail("unknown layer");
+            cur = &tables.third[{a, b}][where == "ABOVE"]; *cur = InterlayerTables::ThirdSide(); cur->loaded = true;
+        } else if (!cur) return fail("line outside a THIRD block");
+        else if (kw == "END") {
+            if (cur->effectByDensity.empty() || cur->bySideGap[0].empty() || cur->bySideGap[1].empty() || cur->byArm[0].empty() || cur->byArm[1].empty())
+                return fail("a THIRD block needs SIDEA, SIDEB, ARMA, ARMB and E rows");
+            cur = nullptr;
+        } else if (kw == "KX") { if (!(ls >> cur->planeShare)) return fail("expected: KX <k>"); }
+        else {
+            vector<pair<double, double>>* rows = kw == "SIDEA" ? &cur->bySideGap[0] : kw == "SIDEB" ? &cur->bySideGap[1] : kw == "ARMA" ? &cur->byArm[0]
+                                               : kw == "ARMB" ? &cur->byArm[1] : kw == "E" ? &cur->effectByDensity : nullptr;
+            if (!rows) return fail("unknown keyword " + kw);
+            double x, y;
+            if (!(ls >> x >> y) || x <= 0) return fail("expected: " + kw + " <value above 0> <share>");
+            rows->push_back({x, y});
+        }
+    }
+    if (cur) { fprintf(stderr, "error: %s: missing END\n", path.c_str()); return false; }
+    for (auto& entry : tables.third) for (auto& side : entry.second)
+        for (auto* rows : {&side.bySideGap[0], &side.bySideGap[1], &side.byArm[0], &side.byArm[1], &side.effectByDensity}) sort(rows->begin(), rows->end());
+    return true;
+}
+
+inline double unionAreaInside(const vector<Rect>& rects, const Rect& region);   // Pex_Test.cpp
+struct ThirdStats { long crossings = 0, touched = 0; double sumFactor = 0; };
+static ThirdStats thirdStats;
+
+static double thirdRowsAt(const vector<pair<double, double>>& rows, double x) {   // linear, held past both ends
+    if (x <= rows.front().first) return rows.front().second;
+    for (size_t i = 0; i + 1 < rows.size(); ++i)
+        if (x <= rows[i + 1].first) return linearInterp(x, rows[i].first, rows[i + 1].first, rows[i].second, rows[i + 1].second);
+    return rows.back().second;
+}
+// one side of a wire: its neighbour g minimum spacings away, linear in 1/g (0 = open -> share 1)
+static double thirdSideShare(const vector<pair<double, double>>& rows, double gap, double minSpacing) {
+    if (gap >= IL_OPEN / 2) return 1.0;
+    double g = gap / minSpacing;
+    if (g <= rows.front().first) return rows.front().second;
+    if (g >= rows.back().first) return linearInterp(1 / g, 0.0, 1 / rows.back().first, 1.0, rows.back().second);
+    for (size_t i = 0; i + 1 < rows.size(); ++i)
+        if (g <= rows[i + 1].first) return linearInterp(1 / g, 1 / rows[i + 1].first, 1 / rows[i].first, rows[i + 1].second, rows[i].second);
+    return rows.back().second;
+}
+// one arm: linear in log(arm); full (1) from the study's own 8 um wires on; below the first row on towards 0 with the
+// first two rows' slope in um
+static double thirdArmShare(const vector<pair<double, double>>& rows, double arm, double refArm) {
+    if (arm >= refArm) return 1.0;
+    if (arm <= rows.front().first) {
+        if (rows.size() < 2) return rows.front().second;
+        double slope = (rows[1].second - rows[0].second) / (rows[1].first - rows[0].first);
+        return max(0.0, rows[0].second - slope * (rows[0].first - arm));
+    }
+    for (size_t i = 0; i + 1 < rows.size(); ++i)
+        if (arm <= rows[i + 1].first) return linearInterp(log(arm), log(rows[i].first), log(rows[i + 1].first), rows[i].second, rows[i + 1].second);
+    return linearInterp(log(arm), log(rows.back().first), log(refArm), rows.back().second, 1.0);
+}
+
+// what is left of a crossing's coupling (after its arm factor) with the metal below A and above B
+static double thirdLayerLeft(const InterlayerTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes, const ShapeFinder& findNearby,
+                             const Shape& lower, const Shape& upper, double coupling, double fringeOpen, double refHalfLength,
+                             const SideState (&sidesA)[2], const SideState (&sidesB)[2]) {
+    auto found = tables.third.find({lower.layer, upper.layer});
+    if (found == tables.third.end() || coupling <= 0) return coupling;
+    double r = tables.thirdRadius, before = coupling;
+    Rect region{max(lower.box.xMin, upper.box.xMin) - r, max(lower.box.yMin, upper.box.yMin) - r,
+                min(lower.box.xMax, upper.box.xMax) + r, min(lower.box.yMax, upper.box.yMax) + r};
+    double area = (region.xMax - region.xMin) * (region.yMax - region.yMin);
+    bool armsKnown = false; double arms[2][2] = {{0, 0}, {0, 0}}, refArm[2] = {0, 0};
+    for (int side = 0; side < 2; ++side) {
+        const auto& t = found->second[side];
+        int layer = side == 0 ? lower.layer - 1 : upper.layer + 1;
+        if (!t.loaded || layer < 0 || layer >= (int)layers.size() || area <= 0) continue;
+        vector<Rect> rects;   // other nets' metal (the crossing's own nets' metal there is part of A or B)
+        findNearby(layer, region, [&](int id) { if (shapes[id].net != lower.net && shapes[id].net != upper.net) rects.push_back(shapes[id].box); });
+        if (rects.empty()) continue;
+        double density = min(1.0, unionAreaInside(rects, region) / area);
+        double effect = density < t.effectByDensity.front().first ? t.effectByDensity.front().second * density / t.effectByDensity.front().first
+                                                                  : thirdRowsAt(t.effectByDensity, density);
+        if (!armsKnown) {
+            for (int wire = 0; wire < 2; ++wire) {
+                const Shape& own = wire == 0 ? lower : upper; const Shape& other = wire == 0 ? upper : lower;
+                bool isHorizontal = own.direction == 'H';
+                double from = isHorizontal ? other.box.xMin : other.box.yMin, to = isHorizontal ? other.box.xMax : other.box.yMax;
+                refArm[wire] = refHalfLength - (to - from) / 2;
+                arms[wire][0] = armLength(shapes, findNearby, own, from, -1, refArm[wire] + 0.01);
+                arms[wire][1] = armLength(shapes, findNearby, own, to, +1, refArm[wire] + 0.01);
+            }
+            armsKnown = true;
+        }
+        double share = 1;
+        for (int wire = 0; wire < 2; ++wire) {
+            const SideState (&sides)[2] = wire == 0 ? sidesA : sidesB;
+            double spacing = layers[wire == 0 ? lower.layer : upper.layer].minSpacing;
+            share *= 0.5 * (thirdSideShare(t.bySideGap[wire], sides[0].gap, spacing) + thirdSideShare(t.bySideGap[wire], sides[1].gap, spacing));
+            share *= 0.5 * (thirdArmShare(t.byArm[wire], arms[wire][0], refArm[wire]) + thirdArmShare(t.byArm[wire], arms[wire][1], refArm[wire]));
+        }
+        double taken = t.planeShare * fringeOpen * share * effect;
+        coupling *= 1 - min(0.8, taken / before);   // both sides: one after the other
+    }
+    ++thirdStats.crossings; if (coupling < before * 0.999) ++thirdStats.touched; thirdStats.sumFactor += coupling / before;
+    return coupling;
+}
+
+// INTERLAYER_LONGARM_FILE (Dec 31; Cap_Table_Generator/Crossings/Long_Arm_Study.py):
+//   REFLENGTH <um>                                  the crossing table's wire length (8)
+//   LONGARM <lower> <upper>
+//     ROW GAP <g> DEPTH <d> <L> <fA> <fB> <fBoth>   factor vs REFLENGTH when only A / only B / both are L long, with
+//                                                   every side's nearest neighbour g minimum spacings away (0 = none)
+//   END
+inline bool loadInterlayerLongArm(const string& path, const vector<Layer>& layers, InterlayerTables& tables) {
+    ifstream in(path);
+    if (!in) { fprintf(stderr, "error: cannot open %s\n", path.c_str()); return false; }
+    auto layerIndex = [&](const string& name) { for (size_t i = 0; i < layers.size(); ++i) if (layers[i].name == name) return (int)i; return -1; };
+    InterlayerTables::LongArmTable* cur = nullptr;
+    double refLength = 8;
+    string line; int lineNo = 0;
+    auto fail = [&](const string& why) { fprintf(stderr, "error: %s line %d: %s\n", path.c_str(), lineNo, why.c_str()); return false; };
+    while (getline(in, line)) {
+        ++lineNo;
+        size_t hash = line.find('#'); if (hash != string::npos) line = line.substr(0, hash);
+        istringstream ls(line); string kw;
+        if (!(ls >> kw)) continue;
+        if (kw == "REFLENGTH") { if (!(ls >> refLength) || refLength <= 0) return fail("expected: REFLENGTH <um>"); }
+        else if (kw == "LONGARM") {
+            string lo, hi; if (!(ls >> lo >> hi)) return fail("expected: LONGARM <lower> <upper>");
+            int a = layerIndex(lo), b = layerIndex(hi); if (a < 0 || b < 0) return fail("unknown layer");
+            cur = &tables.longArm[{a, b}]; cur->envs.clear(); cur->refLength = refLength;
+        } else if (kw == "END") cur = nullptr;
+        else if (kw == "ROW") {
+            if (!cur) return fail("ROW outside a LONGARM block");
+            string g, d; double gap, len, fa, fb, fboth; int depth;
+            if (!(ls >> g >> gap >> d >> depth >> len >> fa >> fb >> fboth) || g != "GAP" || d != "DEPTH" || len <= refLength)
+                return fail("expected: ROW GAP <g> DEPTH <d> <L > REFLENGTH> <fA> <fB> <fBoth>");
+            InterlayerTables::LongArmEnv* env = nullptr;
+            for (auto& e : cur->envs) if (e.gapMult == gap && e.depth == depth) env = &e;
+            if (!env) { cur->envs.push_back({gap, depth, {}}); env = &cur->envs.back(); }
+            env->rows.push_back({len, fa, fb, fboth});
+        } else return fail("unknown keyword " + kw);
+    }
+    for (auto& entry : tables.longArm) for (auto& env : entry.second.envs) {
+        sort(env.rows.begin(), env.rows.end());
+        if (!env.rows.empty()) tables.longArmMaxLength = max(tables.longArmMaxLength, env.rows.back()[0]);
+    }
+    return true;
+}
+
+struct LongArmStats { long crossings = 0, longer = 0, extended = 0, held = 0; double sumFactor = 0, maxFactor = 1, maxLength = 0; };
+static LongArmStats longArmStats;
+
+// g(L) = column - 1 for one environment, in log2(L / ref): 0 at the reference length; past the last row extended
+// with the slope of the last two rows (longArmExtend) or held at the last row's value
+static double longArmColumnAt(const InterlayerTables::LongArmEnv& env, double ref, int column, double length, bool extend, bool& extended) {
+    if (length <= ref) return 0.0;
+    vector<pair<double, double>> pts{{0.0, 0.0}};
+    for (auto& row : env.rows) pts.push_back({log2(row[0] / ref), row[column] - 1.0});
+    double u = log2(length / ref);
+    if (u <= pts.back().first) {
+        for (size_t i = 0; i + 1 < pts.size(); ++i)
+            if (u <= pts[i + 1].first) return linearInterp(u, pts[i].first, pts[i + 1].first, pts[i].second, pts[i + 1].second);
+    }
+    if (!extend || pts.size() < 2) return pts.back().second;
+    extended = true;
+    const auto& p1 = pts[pts.size() - 2]; const auto& p2 = pts.back();
+    return p2.second + (p2.second - p1.second) / (p2.first - p1.first) * (u - p2.first);
+}
+
+// the same, between the table's environments: x = 1 / (nearest gap in minimum spacings), 0 = no neighbour;
+// depth-1 rows along x, the DEPTH 3 row (C0) blended in at the minimum gap by depth
+static double longArmAt(const InterlayerTables::LongArmTable& table, int column, double length, double gapMult, int depth, bool extend, bool& extended) {
+    double x = (gapMult <= 0 || gapMult >= IL_OPEN / 2) ? 0.0 : min(1.0, 1.0 / max(gapMult, 1.0));
+    vector<pair<double, double>> chain;   // (x, g) of the depth <= 1 rows
+    double gC0 = NAN;
+    for (auto& env : table.envs) {
+        double g = longArmColumnAt(env, table.refLength, column, length, extend, extended);
+        if (env.depth >= 3) gC0 = g;
+        else chain.push_back({env.gapMult <= 0 ? 0.0 : 1.0 / env.gapMult, g});
+    }
+    if (chain.empty()) return 0.0;
+    sort(chain.begin(), chain.end());
+    double g = chain.front().second;
+    if (x >= chain.back().first) g = chain.back().second;
+    else for (size_t i = 0; i + 1 < chain.size(); ++i)
+        if (x <= chain[i + 1].first) { g = linearInterp(x, chain[i].first, chain[i + 1].first, chain[i].second, chain[i + 1].second); break; }
+    if (!std::isnan(gC0) && depth >= 2) {
+        double w = (min(depth, 3) - 1) / 2.0 * x;
+        g = (1 - w) * g + w * gC0;
+    }
+    return g;
+}
+
+// the long-wire factor of one crossing: 1 + gA + gB + cross term (both long)
+static double longArmFactor(const InterlayerTables& tables, const vector<Layer>& layers, const Shape& lower, const Shape& upper, double widthA, double widthB,
+                            const SideState& aPlus, const SideState& aMinus, const SideState& bPlus, const SideState& bMinus) {
+    auto found = tables.longArm.find({lower.layer, upper.layer});
+    if (found == tables.longArm.end()) return 1.0;
+    const auto& table = found->second;
+    double ref = table.refLength;
+    double oxMin = max(lower.box.xMin, upper.box.xMin), oxMax = min(lower.box.xMax, upper.box.xMax);
+    double oyMin = max(lower.box.yMin, upper.box.yMin), oyMax = min(lower.box.yMax, upper.box.yMax);
+    auto arms = [&](const Shape& wire) {   // the wire's two arms past the crossing area
+        return wire.direction == 'H' ? pair<double, double>{oxMin - wire.box.xMin, wire.box.xMax - oxMax}
+                                     : pair<double, double>{oyMin - wire.box.yMin, wire.box.yMax - oyMax};
+    };
+    auto envOf = [&](const SideState& plus, const SideState& minus, double spacing) {   // nearest side: gap in spacings, depth
+        const SideState& near = plus.gap <= minus.gap ? plus : minus;
+        double g = near.gap >= IL_OPEN / 2 ? 0.0 : near.gap / spacing;
+        return pair<double, int>{g, near.gap >= IL_OPEN / 2 ? 0 : near.depth};
+    };
+    auto [gapA, depthA] = envOf(aPlus, aMinus, layers[lower.layer].minSpacing);
+    auto [gapB, depthB] = envOf(bPlus, bMinus, layers[upper.layer].minSpacing);
+    bool extended = false;
+    auto wireTerm = [&](const pair<double, double>& armPair, double otherWidth, int column, double gap, int depth, double& uMean, double& longest) {
+        double g = 0; uMean = 0;
+        for (double arm : {armPair.first, armPair.second}) {
+            double len = 2 * max(0.0, arm) + otherWidth;      // the study's wires: symmetric, L = 2 arm + other width
+            longest = max(longest, len);
+            g += 0.5 * longArmAt(table, column, len, gap, depth, tables.longArmExtend, extended);
+            uMean += 0.5 * log2(max(len, ref) / ref);
+        }
+        return g;
+    };
+    double uA, uB, longest = 0;
+    double gA = wireTerm(arms(lower), widthB, 1, gapA, depthA, uA, longest);
+    double gB = wireTerm(arms(upper), widthA, 2, gapB, depthB, uB, longest);
+    double cross = 0;
+    if (uA > 0 && uB > 0) {
+        double lc = ref * pow(2.0, sqrt(uA * uB));
+        auto crossAt = [&](double gap, int depth) {
+            return longArmAt(table, 3, lc, gap, depth, tables.longArmExtend, extended) - longArmAt(table, 1, lc, gap, depth, tables.longArmExtend, extended)
+                   - longArmAt(table, 2, lc, gap, depth, tables.longArmExtend, extended);
+        };
+        cross = 0.5 * (crossAt(gapA, depthA) + crossAt(gapB, depthB));
+    }
+    double factor = max(0.0, 1 + gA + gB + cross);
+    ++longArmStats.crossings; longArmStats.sumFactor += factor;
+    if (longest > ref) ++longArmStats.longer;
+    if (!tables.longArmExtend && longest > tables.longArmMaxLength) { ++longArmStats.held; longArmStats.maxLength = max(longArmStats.maxLength, longest); }
+    if (extended) { ++longArmStats.extended; longArmStats.maxFactor = max(longArmStats.maxFactor, factor); longArmStats.maxLength = max(longArmStats.maxLength, longest); }
+    return factor;
+}
+
 struct InterlayerStats { long crossings = 0, parallelRuns = 0, oldFormula = 0; };
 static InterlayerStats interlayerStats;
 
@@ -696,6 +982,18 @@ inline double interlayerCoupling(const InterlayerTables& tables, const vector<La
                        crossingC0(crossTable, crossTable.sidePhi[0].minWidth, crossTable.sidePhi[1].minWidth) * extra;
         }
         if (tables.armOn && crossTable.armTable.loaded) coupling *= crossingArmFactor(crossTable, shapes, findNearby, lower, upper, widthA, widthB, spacingA, spacingB, sideFactorA, sideFactorB, stateAPlus, stateAMinus, stateBPlus, stateBMinus);
+        if (tables.longArmOn) coupling *= longArmFactor(tables, layers, lower, upper, widthA, widthB, stateAPlus, stateAMinus, stateBPlus, stateBMinus);
+        if (tables.thirdOn) {    // metal on the layer below A / above B (INTERLAYER_THIRD)
+            double phiOpenA = phiOfSide(crossTable.sidePhi[0], IL_OPEN, 3, widthA), phiOpenB = phiOfSide(crossTable.sidePhi[1], IL_OPEN, 3, widthB);
+            double c0 = crossingC0(crossTable, widthA, widthB);
+            double open = c0 * combineSideFactors(phiOpenA, phiOpenA, crossTable.sideInteraction) * combineSideFactors(phiOpenB, phiOpenB, crossTable.sideInteraction);
+            if (crossTable.hasCorners)   // all four corners open
+                open += 4 * crossingC0(crossTable, crossTable.sidePhi[0].minWidth, crossTable.sidePhi[1].minWidth) *
+                        cornerExtraAt(crossTable.cornerGapsA, crossTable.cornerGapsB, crossTable.cornerExtra, IL_OPEN, IL_OPEN) *
+                        (1 + crossTable.cornerEtaA * (phiOpenA - 1)) * (1 + crossTable.cornerEtaB * (phiOpenB - 1));
+            SideState sidesA[2] = {stateAPlus, stateAMinus}, sidesB[2] = {stateBPlus, stateBMinus};
+            coupling = thirdLayerLeft(tables, layers, shapes, findNearby, lower, upper, coupling, open - c0, crossTable.armTable.tableHalfLength, sidesA, sidesB);
+        }
         if (geomOut) {
             geomOut->slabXMin = max(lower.box.xMin, upper.box.xMin); geomOut->slabXMax = min(lower.box.xMax, upper.box.xMax);
             geomOut->slabYMin = max(lower.box.yMin, upper.box.yMin); geomOut->slabYMax = min(lower.box.yMax, upper.box.yMax);

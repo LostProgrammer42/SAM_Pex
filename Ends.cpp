@@ -22,7 +22,8 @@
 // v2 (SAMELAYER_END_ENV ON, --end-env=on|off): the end above is for two wires alone.  Surroundings take part of
 // it (end_env_study.py / end_combo_study.py, FastCap2), so each real end is also looked at for:
 //   inline: the nearest same-layer metal PAST the end, in the band of the wire that stops + the gap (any net, also
-//           the stopping wire's own net after a break; not the wire that goes on): D = distance / minimum spacing
+//           the stopping wire's own net after a break; not the wire that goes on, unless SAMELAYER_END_FACING is ON
+//           and its net's metal crosses in front of the stopping wire): D = distance / minimum spacing
 //   far:    the stopping wire's neighbour on its FAR side (away from the other wire), next to the end
 //           (along the run within one minimum spacing of it): G = gap / minimum spacing; both stop: the closer of
 //           the two wires' far-side neighbours
@@ -271,7 +272,7 @@ inline double surroundingsLookup(const vector<EndEnvTableBlock>& blocks, double 
 // [c1, c2]; skips the two shapes, and the continuing wire's own net inside its own band.  -1 = none within reach.
 inline double inlineDistancePastEnd(const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& shapeA, const Shape& shapeB,
                             bool runAlongY, double endAt, int direction, double bandLow, double bandHigh, double reach,
-                            const Shape* wireGoingOn) {
+                            const Shape* wireGoingOn, bool facingOn = false) {
     const double tol = 1e-6;
     double searchStart = direction > 0 ? endAt : endAt - reach, searchEnd = direction > 0 ? endAt + reach : endAt;
     Rect searchBox = runAlongY ? Rect{bandLow + tol, searchStart, bandHigh - tol, searchEnd} : Rect{searchStart, bandLow + tol, searchEnd, bandHigh - tol};
@@ -286,7 +287,13 @@ inline double inlineDistancePastEnd(const vector<Shape>& shapes, const ShapeFind
         if (direction > 0 ? (alongHigh <= endAt + tol || alongLow >= searchEnd) : (alongLow >= endAt - tol || alongHigh <= searchStart)) return;
         if (wireGoingOn && other.net == wireGoingOn->net) {
             double goingOnLow = runAlongY ? wireGoingOn->box.xMin : wireGoingOn->box.yMin, goingOnHigh = runAlongY ? wireGoingOn->box.xMax : wireGoingOn->box.yMax;
-            if (acrossLow < goingOnHigh - tol && acrossHigh > goingOnLow + tol) return;                          // the wire that goes on
+            if (acrossLow < goingOnHigh - tol && acrossHigh > goingOnLow + tol) {                                // the wire that goes on
+                // SAMELAYER_END_FACING: its metal still counts when it also crosses in front of the wire that stops (the
+                // trunk of a comb: the fingers' own net closes off the space past the other net's fingertips)
+                const Shape& stops = wireGoingOn == &shapeA ? shapeB : shapeA;
+                double stopsLow = runAlongY ? stops.box.xMin : stops.box.yMin, stopsHigh = runAlongY ? stops.box.xMax : stops.box.yMax;
+                if (!facingOn || acrossLow >= stopsHigh - tol || acrossHigh <= stopsLow + tol) return;
+            }
         }
         double distance = direction > 0 ? max(0.0, alongLow - endAt) : max(0.0, endAt - alongHigh);
         if (nearest < 0 || distance < nearest) nearest = distance;
@@ -325,7 +332,7 @@ inline double farSideGap(const vector<Shape>& shapes, const ShapeFinder& findNea
 // at the two ends.  perUm: the pair's per-um value (raw side / run).
 inline void addStretchEnds(const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& shapeA, const Shape& shapeB,
                            PairGeometry& geom, Coupling& coupling, double perUm, bool surroundingsOn = false,
-                           const double* perUmAtEnd = nullptr) {   // CAP_ENV ON: per-um value at each end
+                           const double* perUmAtEnd = nullptr, bool facingOn = false) {   // CAP_ENV ON: per-um value at each end
     if (!stretchEndTables.loaded || geom.clearIntervals.empty() || perUm <= 0) return;
     // past the end table's widest spacing (a far row, HALO <layer> beyond it): the far rows' RUNFACTOR covers the ends
     if (shapeA.layer < (int)stretchEndTables.byLayer.size() && !stretchEndTables.byLayer[shapeA.layer].empty() &&
@@ -372,7 +379,7 @@ inline void addStretchEnds(const vector<Shape>& shapes, const ShapeFinder& findN
             double maxInlineDist = 0, maxFarGap = 0;
             for (auto& block : stretchEndTables.inlineByLayer[shapeA.layer][endType]) maxInlineDist = max(maxInlineDist, block.distances.back());
             for (auto& block : stretchEndTables.farByLayer[shapeA.layer][endType]) maxFarGap = max(maxFarGap, block.distances.back());
-            double inlineDist = inlineDistancePastEnd(shapes, findNearby, shapeA, shapeB, runAlongY, endAt, direction, bandLow, bandHigh, 2 * maxInlineDist * minSpacing, wireGoingOn);
+            double inlineDist = inlineDistancePastEnd(shapes, findNearby, shapeA, shapeB, runAlongY, endAt, direction, bandLow, bandHigh, 2 * maxInlineDist * minSpacing, wireGoingOn, facingOn);
             double farGap = -1;
             if (wireGoingOn != &shapeB) farGap = farSideGap(shapes, findNearby, shapeB, shapeA, runAlongY, endAt, minSpacing, 2 * maxFarGap * minSpacing);
             if (wireGoingOn != &shapeA) {
