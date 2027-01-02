@@ -253,6 +253,62 @@ inline double capEnvSidewall(const Tech& tech, const vector<Shape>& shapes, cons
     return total;
 }
 
+// SAMELAYER_END_PLANES: how much more than the plain run the field past a wire's tip loses to metal on the next layers.
+// The plain run keeps c = C(densities) / C(none); the end extra keeps c x c^p (fsv, Jan 1: p about 2.1 at minimum spacing, 1.4 at
+// 2x, 1.0 at 3x, 0.8 at 5x; same on li1, met1, met2).  Where metal past the tip or a far-side neighbour already cuts the extra
+// by more, nothing is added (addStretchEnds takes the strongest).  Density: +- END_PLANE_REACH um around the tip.
+constexpr double END_PLANE_POWER = 2.1, END_PLANE_GAP_POWER = -0.6, END_PLANE_REACH = 0.5;
+static void endPlaneFactors(const Tech& tech, const vector<Shape>& shapes, const Shape& shapeA, const Shape& shapeB, const PairGeometry& geom,
+                            const ShapeFinder& findNearby, double (&factor)[2]) {
+    bool gapInX = geom.facingAxis == 'x';
+    double low = gapInX ? min(shapeA.box.xMin, shapeB.box.xMin) : min(shapeA.box.yMin, shapeB.box.yMin), high = gapInX ? max(shapeA.box.xMax, shapeB.box.xMax) : max(shapeA.box.yMax, shapeB.box.yMax);
+    double ends[2] = {gapInX ? geom.slabYMin : geom.slabXMin, gapInX ? geom.slabYMax : geom.slabXMax};
+    double open = capEnvCouplingPerUm(tech, shapeA.layer, geom.gap, 0, 0, geom.widthA, geom.widthB);
+    if (open <= 0) return;
+    for (int e = 0; e < 2; ++e) {
+        Rect region = gapInX ? Rect{low, ends[e] - END_PLANE_REACH, high, ends[e] + END_PLANE_REACH} : Rect{ends[e] - END_PLANE_REACH, low, ends[e] + END_PLANE_REACH, high};
+        double density[2] = {0, 0};
+        for (int side = 0; side < 2; ++side) {
+            int layer = shapeA.layer + (side ? 1 : -1);
+            if (layer < 0 || layer >= (int)tech.layers.size()) continue;
+            vector<Rect> rects;
+            findNearby(layer, region, [&](int id) { rects.push_back(shapes[id].box); });
+            density[side] = min(1.0, unionAreaInside(rects, region) / ((region.xMax - region.xMin) * (region.yMax - region.yMin)));
+        }
+        double kept = capEnvCouplingPerUm(tech, shapeA.layer, geom.gap, density[0], density[1], geom.widthA, geom.widthB) / open;
+        factor[e] = pow(min(1.0, max(0.01, kept)), END_PLANE_POWER * pow(max(1.0, geom.gap / tech.layers[shapeA.layer].minSpacing), END_PLANE_GAP_POWER));
+    }
+}
+
+// SAMELAYER_FAR (Jan 1; values from fsv on met1 tracks and openings): same-layer wires that do not face each other directly.
+//  - an opening between two blocking wires: the field needs about half of FAR_EDGE_LOSS minimum spacings at each blocked edge,
+//    so W um of opening count as W x W / (W + loss);
+//  - the outer neighbours (SAMELAYER_OUTER, solved on direct neighbours) take more from a pair that is far apart, and about the
+//    third power from a wire hidden behind another one.
+// The plain outer factor itself is applied by the caller.
+constexpr double FAR_EDGE_LOSS = 2.6, FAR_EDGE_GAP_POWER = 0.3, FAR_HIDDEN_OUTER_POWER = 3.0, FAR_CLEAR_OUTER_SLOPE = 0.36;
+static void farWireFactors(const Tech& tech, int layer, double outer, PairGeometry& geom, Coupling& coupling) {
+    double spacing = tech.layers[layer].minSpacing, gapRatio = geom.gap / (4 * spacing), before = 0, after = 0;
+    if (gapRatio < 0.5) return;                                  // direct neighbours: as solved
+    double loss = FAR_EDGE_LOSS * spacing * pow(gapRatio, FAR_EDGE_GAP_POWER);
+    double clearPower = 1 + FAR_CLEAR_OUTER_SLOPE * max(0.0, log2(gapRatio));
+    vector<size_t> order(geom.pieces.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    sort(order.begin(), order.end(), [&](size_t p, size_t q) { return geom.pieces[p].runStart < geom.pieces[q].runStart; });
+    for (size_t i = 0; i < order.size(); ++i) {
+        SidewallPiece& piece = geom.pieces[order[i]];
+        double factor;
+        if (piece.blockerWidth > 0) factor = pow(outer, FAR_HIDDEN_OUTER_POWER - 1);
+        else {
+            int blockedEdges = (i > 0) + (i + 1 < order.size());   // pieces change only where the blockers change
+            double length = piece.runEnd - piece.runStart;
+            factor = pow(outer, clearPower - 1) * (blockedEdges ? length / (length + 0.5 * blockedEdges * loss) : 1.0);
+        }
+        before += piece.capFF; piece.capFF *= factor; after += piece.capFF;
+    }
+    if (before > 0) coupling.sidewallFF *= after / before;
+}
+
 // Evaluates one candidate pair and adds it to the map. If sink is non-null, every facing pair is
 // also recorded (including fully blocked ones, with C = 0) so the visualizer can show them.
 inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const vector<Shape>& shapes, int idxA, int idxB,
@@ -283,7 +339,9 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
                     perUmAtEnds[0] = firstPiece->runEnd > firstPiece->runStart ? firstPiece->capFF / (firstPiece->runEnd - firstPiece->runStart) : 0;
                     perUmAtEnds[1] = lastPiece->runEnd > lastPiece->runStart ? lastPiece->capFF / (lastPiece->runEnd - lastPiece->runStart) : 0;
                 }
-                addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, perUmAtEnds, tech.stretchEndFacingOn);
+                double planeFactorAtEnds[2] = {1, 1};
+                if (tech.stretchEndPlanesOn) endPlaneFactors(tech, shapes, shapes[idxA], shapes[idxB], geom, findNearby, planeFactorAtEnds);
+                addStretchEnds(shapes, findNearby, shapes[idxA], shapes[idxB], geom, coupling, beforeBlocking.sidewallFF / geom.runLengthOrArea, tech.stretchEndEnvOn, perUmAtEnds, tech.stretchEndFacingOn, tech.stretchEndPlanesOn ? planeFactorAtEnds : nullptr);
             }
         } else {   // today's model: C spread evenly over the clear intervals
             double clearTotal = 0;
@@ -300,6 +358,7 @@ inline void evaluateShapePair(CouplingMap& couplings, const Tech& tech, const ve
     }
     if (tech.samelayerOuterOn && coupling.sidewallFF > 0) {     // metal on the wires' outer sides (Outer.cpp)
         double outer = outerPairFactor(shapes, findNearby, tech, shapes[idxA], shapes[idxB]);
+        if (tech.samelayerFarOn && tech.capEnvOn && !geom.pieces.empty()) farWireFactors(tech, shapes[idxA].layer, outer, geom, coupling);
         coupling.sidewallFF *= outer;
         for (auto& piece : geom.pieces) piece.capFF *= outer;
     }
@@ -346,8 +405,13 @@ inline CouplingMap removeDuplicateCrossings(vector<ShapePair>& records, const ve
         vector<int> parent(count);
         for (int idxQ = 0; idxQ < count; ++idxQ) parent[idxQ] = idxQ;
         function<int(int)> findRoot = [&](int item) { while (parent[item] != item) item = parent[item] = parent[parent[item]]; return item; };
-        for (int idxP = 0; idxP < count; ++idxP)
-            for (int idxQ = idxP + 1; idxQ < count; ++idxQ) {
+        vector<int> byX(count);   // sorted by the left edge: only records whose x ranges meet are compared (same groups, no n^2)
+        for (int i = 0; i < count; ++i) byX[i] = i;
+        sort(byX.begin(), byX.end(), [&](int p, int q) { return records[recordIds[p]].geom.slabXMin < records[recordIds[q]].geom.slabXMin; });
+        for (int posP = 0; posP < count; ++posP)
+            for (int posQ = posP + 1; posQ < count; ++posQ) {
+                int idxP = byX[posP], idxQ = byX[posQ];
+                if (records[recordIds[idxQ]].geom.slabXMin > records[recordIds[idxP]].geom.slabXMax + 2e-6) break;
                 const PairGeometry& geomP = records[recordIds[idxP]].geom; const PairGeometry& geomQ = records[recordIds[idxQ]].geom;
                 double overlapX = min(geomP.slabXMax, geomQ.slabXMax) - max(geomP.slabXMin, geomQ.slabXMin), overlapY = min(geomP.slabYMax, geomQ.slabYMax) - max(geomP.slabYMin, geomQ.slabYMin);
                 if (overlapX >= -1e-6 && overlapY >= -1e-6) parent[findRoot(idxP)] = findRoot(idxQ);
@@ -407,7 +471,7 @@ CouplingMap extractWithQuadTrees(const Tech& tech, const vector<Shape>& shapes, 
         });
         // layer above: shapes overlapping this box (each cross-layer pair seen once, from the lower shape)
         if (shape.layer + 1 < layerCount) {   // INTERLAYER ON: also side-by-side parallel runs, up to 1 um apart sideways
-            double interlayerReach = (tech.interlayerOn && interlayerTables.loaded) ? 1.0 + 2 * GEOM_EPS : 0.0;
+            double interlayerReach = (tech.interlayerOn && interlayerTables.loaded) ? (nearTables.tipOn ? 2.4 : 1.0) + 2 * GEOM_EPS : 0.0;
             trees[shape.layer + 1].query(interlayerReach > 0 ? shape.box.expanded(interlayerReach) : shape.box, [&](int otherId) { candidates.push_back(otherId); });
         }
         // Evaluate only after the queries above have finished: slab blocking runs its own tree
@@ -573,7 +637,7 @@ bool writeSampex(const string& path, const Design& design, const Tech& tech, con
 static const char* USAGE =
     "usage: pex [design.def] [tech.cfg] [out.sampex] [--model=analytic|table] [--merge=on|off] [--min-run=um] "
     "[--cap-env=on|off] [--interlayer=on|off] [--arm=on|off] [--dedup=on|off] [--ground=on|off] [--ground-mirror=on|off] [--ground-uncounted=on|off] "
-    "[--end-capenv=local|none] [--halo=um] [--ground-section=um] [--ends=on|off] [--end-env=on|off] [--end-facing=on|off] [--third-layer=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
+    "[--end-capenv=local|none] [--halo=um] [--ground-section=um] [--ground-lone=on|off] [--tip=on|off] [--ground-near=on|off] [--ends=on|off] [--end-env=on|off] [--end-facing=on|off] [--far=on|off] [--end-planes=on|off] [--third-layer=on|off] [--pins=file.pins] [--spef=out.spef] [--check=on|off]\n";
 
 // The on/off options and the Tech switch each one sets.
 struct OnOffOption {
@@ -583,7 +647,7 @@ struct OnOffOption {
 static const OnOffOption ON_OFF_OPTIONS[] = {
     {"merge", &Tech::mergeFragmentsOn},     {"cap-env", &Tech::capEnvOn},        {"interlayer", &Tech::interlayerOn},
     {"arm", &Tech::crossingArmOn},          {"dedup", &Tech::crossingDedupOn},   {"ground", &Tech::groundOn},
-    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"parallel-width-at-edge", &Tech::parallelWidthAtEdge}, {"samelayer-outer", &Tech::samelayerOuterOn}, {"third-layer", &Tech::thirdLayerOn}, {"long-arm", &Tech::longArmOn}, {"long-arm-extend", &Tech::longArmExtend}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn}, {"end-facing", &Tech::stretchEndFacingOn},
+    {"ground-mirror", &Tech::groundMirror}, {"ground-uncounted", &Tech::groundUncounted}, {"parallel-width-at-edge", &Tech::parallelWidthAtEdge}, {"samelayer-outer", &Tech::samelayerOuterOn}, {"third-layer", &Tech::thirdLayerOn}, {"ground-lone", &Tech::groundLoneOn}, {"tip", &Tech::tipOn}, {"ground-near", &Tech::groundNearOn}, {"long-arm", &Tech::longArmOn}, {"long-arm-extend", &Tech::longArmExtend}, {"ends", &Tech::stretchEndsOn},      {"end-env", &Tech::stretchEndEnvOn}, {"end-facing", &Tech::stretchEndFacingOn}, {"far", &Tech::samelayerFarOn}, {"end-planes", &Tech::stretchEndPlanesOn},
     {"check", &Tech::bruteCheckOn},
 };
 // The options that take another kind of value.
@@ -770,11 +834,22 @@ static void printModelSettings(const Tech& tech) {
                tech.stretchEndUsesLocalCapEnv ? "CAP_ENV's at each end (LOCAL)" : "unshielded (NONE)");
     groundOnlyCounted = tech.groundUncounted;
     groundSectionSize = tech.groundSection;
+    groundLoneOn = tech.groundLoneOn;
+    if (tech.tipOn || tech.groundNearOn) {
+        if (tech.nearPath.empty()) { fprintf(stderr, "error: INTERLAYER_TIP / GROUND_NEAR need INTERLAYER_NEAR_FILE in the tech file\n"); exit(1); }
+        if (!loadNearTables(tech.nearPath, tech.layers, nearTables)) exit(1);
+        nearTables.tipOn = tech.tipOn; nearTables.groundOn = tech.groundNearOn;
+        printf("Near misses on the next layer: tips %s, taken out of the ground %s (%s)\n", tech.tipOn ? "ON" : "OFF", tech.groundNearOn ? "ON" : "OFF", tech.nearPath.c_str());
+    }
     parallelWidthAtEdge = tech.parallelWidthAtEdge;
     if (tech.interlayerOn && tech.parallelWidthAtEdge) printf("Side-by-side inter-layer runs: width ratio at e = 0 (PARALLEL_WIDTH_AT_EDGE ON)\n");
     if (tech.groundOn)
         printf("Ground (substrate) capacitance: ON, model v3 (%s), mirror %s%s\n", tech.groundV3File.c_str(),
                tech.groundMirror ? "ON" : "OFF", tech.groundUncounted ? ", GROUND_UNCOUNTED ON (only metal pex couples to shields it)" : "");
+    if (tech.groundOn && tech.groundLoneOn) {
+        size_t rows = 0; for (const auto& m : groundTables.byLayer) for (const auto& entry : m.loneWires) rows += entry.second.size();
+        printf("  GROUND_LONE: isolated ground corrected from %zu solved lone wires%s\n", rows, rows ? "" : " (no LONE rows in the ground file: nothing changes)");
+    }
     if (tech.groundOn && tech.groundSection > 0)
         printf("  GROUND_SECTION %g um: pieces longer than %g um get their shielding from %g um sections of themselves\n", tech.groundSection, 1.5 * tech.groundSection, tech.groundSection);
     if (!tech.groundOn)
@@ -934,6 +1009,32 @@ static void printCouplingTables(const Tech& tech, const Design& design, const Co
     }
 }
 
+// GROUND_NEAR: what a near miss on the next layer takes out of the two wires' ground: share(d) x C x sqrt(S), S = the piece's own
+// shielding factor (a shielded wire has already given up part of it).  Gaps below the layers' vertical gap are left alone:
+// there the ground model already counts that metal as shielding.
+static double takeNearGround(const Tech& tech, const vector<Shape>& shapes, const vector<ShapePair>& records, vector<double>& groundOfNet) {
+    vector<double> taken(groundPieces.size(), 0.0);
+    for (const ShapePair& r : records) {
+        if (!r.geom.interlayerKind || r.coupling.overlapFF <= 0) continue;
+        const Shape& a = shapes[r.shapeA]; const Shape& b = shapes[r.shapeB];
+        double gx = max(a.box.xMin, b.box.xMin) - min(a.box.xMax, b.box.xMax), gy = max(a.box.yMin, b.box.yMin) - min(a.box.yMax, b.box.yMax), d = max(gx, gy);
+        if (d <= GEOM_EPS) continue;
+        const Shape& lower = a.layer < b.layer ? a : b; const Shape& upper = a.layer < b.layer ? b : a;
+        if (d < tech.layers[upper.layer].zBottom - tech.layers[lower.layer].zBottom - tech.layers[lower.layer].thickness) continue;
+        double share = nearRow(r.geom.interlayerKind == 'P' ? nearTables.shareSide : nearTables.shareTip, d, false);
+        for (int id : {r.shapeA, r.shapeB}) {
+            int piece = id < (int)groundPieceOfShape.size() ? groundPieceOfShape[id] : -1;
+            if (piece >= 0) taken[piece] += share * r.coupling.overlapFF * sqrt(max(0.0, groundPieces[piece].shield));
+        }
+    }
+    double total = 0;
+    for (size_t i = 0; i < taken.size(); ++i) {
+        double t = min(taken[i], 0.7 * groundPieces[i].ff); int net = groundPieces[i].net;
+        if (net >= 0 && net < (int)groundOfNet.size()) { groundOfNet[net] -= t; total += t; }
+    }
+    return total;
+}
+
 // ---------------------------------------------------------------- main
 int main(int argc, char** argv) {
     CommandLine cmd;
@@ -979,6 +1080,7 @@ int main(int argc, char** argv) {
         };
         groundPerNet = computeGround(groundTables, tech.layers, design.shapes, findNearby, design.dieArea, tech.groundMirror,
                                      (int)design.netNames.size(), true);
+        if (nearTables.groundOn) printf("GROUND_NEAR: %.4f fF moved out of the ground by near misses on the next layer\n", takeNearGround(tech, design.shapes, pairRecords, groundPerNet));
     }
     RCNetwork network = buildRCNetwork(design, tech, conn, pairRecords);
     printRCNetwork(design, tech, network);

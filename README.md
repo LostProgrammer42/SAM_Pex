@@ -94,6 +94,11 @@ Every option overrides the matching line in the tech file for this run only.
 | `--end-facing=on\|off` | `SAMELAYER_END_FACING` | V2. The end term also shrinks for metal of the longer wire's own net in front of the shorter wire's tip, as in comb-shaped cells. Needs `SAMELAYER_END_ENV ON`. Off when the line is missing. |
 | `--third-layer=on\|off` | `INTERLAYER_THIRD` | V2. Crossings reduced for metal on the layer below the lower wire or above the upper wire; see *Metal below and above a crossing*. Needs `INTERLAYER_THIRD_FILE`. Off when the line is missing. |
 | `--long-arm=on\|off` | `INTERLAYER_LONGARM` | V2. Crossings of wires longer than the crossing table's 8 µm couple more. Needs `INTERLAYER_LONGARM_FILE`. Past the table's longest wire (32 µm) the last row is kept; `--long-arm-extend=on` (`INTERLAYER_LONGARM_EXTEND`) continues it in log(length). Off when the line is missing. |
+| `--ground-lone=on\|off` | `GROUND_LONE` | After V2, fix 1. Ground of a lone wire corrected for its width and length from the `LONE` rows of the ground file (`Ground_Lone_Study.py`). Off when missing. |
+| `--tip=on\|off` | `INTERLAYER_TIP` | After V2, fix 2. A wire whose tip points at a wire on the next layer, without crossing it, couples to it. Needs `INTERLAYER_NEAR_FILE`. Off when missing. |
+| `--ground-near=on\|off` | `GROUND_NEAR` | After V2, fix 3. The share of a near wire's coupling (next layer, not overlapping) that came out of the ground is taken out of it. Needs `INTERLAYER_NEAR_FILE`. Off when missing. |
+| `--end-planes=on\|off` | `SAMELAYER_END_PLANES` | After V2, fix 4. The end term also shrinks for metal below or above the shorter wire's tip. Needs `--cap-env=on`. Off when missing. |
+| `--far=on\|off` | `SAMELAYER_FAR` | After V2, fix 5. Same-layer wires seen through an opening between other wires, or hidden behind one, couple less. Needs `--cap-env=on`. Off when missing. |
 | `--cap-env=on\|off` | `CAP_ENV` | Older same-layer model that also looks at metal above and below and at metal in the gap. Off by default: on CapBench it is less accurate than the default. |
 | `--end-capenv=local\|none` | `SAMELAYER_END_CAPENV` | Only with `CAP_ENV ON`: the end term uses CAP_ENV's per-µm value at each end (`local`) or the unshielded value (`none`). |
 | `--ground=on\|off` | `GROUND` | Capacitance from each net to the substrate (`GROUND_V3_FILE`). It is worked out per connected piece of metal from its area, outline and corners, then reduced by the other metal around and below it. |
@@ -348,6 +353,11 @@ cell nets whose crossings are counted too high (+8-13%), which the missing groun
 These 200 nets are also the ones the problems were found on, so V2 was scored on fresh ones too (Jan 1: seed 2, the 164 of
 200 sampled nets that are not in the table above, same settings): within 5% or 0.1 fF 70.7% -> 79.9%, within 5% 42.1% -> 50.0%,
 90th percentile 11.8% -> 8.4%, mean error 6.2% -> 5.0% (before V2 -> V2).
+After V2, five more fixes (all ON in `Tables/Sky130/Tech_Sky130.cfg`; Jan 1). On all 364 different nets of both samples, port
+stubs included: within 5% or 0.1 fF 81.6% -> 83.2%, within 5% 52.7% -> 76.6%, mean error 5.0% -> 3.7%. 16 of the 364 nets were
+also used to find the errors. The constants of fixes 3, 4 and 5 are fsv values from test cases and still have to be replaced by
+FastCap2 ones.
+
 Still open in V2: nets under 2 fF are mostly 5-13% low (27% within 5%; 32% before V2), and nets of comb-shaped output cells 5-9%
 high (wires seen through the narrow slots between fingers are counted too strongly).
 

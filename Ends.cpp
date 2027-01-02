@@ -332,7 +332,7 @@ inline double farSideGap(const vector<Shape>& shapes, const ShapeFinder& findNea
 // at the two ends.  perUm: the pair's per-um value (raw side / run).
 inline void addStretchEnds(const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& shapeA, const Shape& shapeB,
                            PairGeometry& geom, Coupling& coupling, double perUm, bool surroundingsOn = false,
-                           const double* perUmAtEnd = nullptr, bool facingOn = false) {   // CAP_ENV ON: per-um value at each end
+                           const double* perUmAtEnd = nullptr, bool facingOn = false, const double* planeFactorAtEnd = nullptr) {   // CAP_ENV ON: per-um value at each end
     if (!stretchEndTables.loaded || geom.clearIntervals.empty() || perUm <= 0) return;
     // past the end table's widest spacing (a far row, HALO <layer> beyond it): the far rows' RUNFACTOR covers the ends
     if (shapeA.layer < (int)stretchEndTables.byLayer.size() && !stretchEndTables.byLayer[shapeA.layer].empty() &&
@@ -390,7 +390,7 @@ inline void addStretchEnds(const vector<Shape>& shapes, const ShapeFinder& findN
             double farFactor = farGap >= 0 ? surroundingsLookup(stretchEndTables.farByLayer[shapeA.layer][endType], geom.gap, farGap / minSpacing, runLength, neutral) : neutral;
             if (inlineDist >= 0) ++stretchEndStats.inlineFound;
             if (farGap >= 0) ++stretchEndStats.farFound;
-            equivRun = endType == 0 ? equivRun * min(inlineFactor, farFactor) : equivRun + min(inlineFactor, farFactor);   // the stronger surroundings only
+            equivRun = endType == 0 ? equivRun * min(min(inlineFactor, farFactor), planeFactorAtEnd && equivRun > 0 ? planeFactorAtEnd[endIdx] : 1.0) : equivRun + min(inlineFactor, farFactor);   // the stronger surroundings only
         }
         added[endIdx] = equivRun * (perUmAtEnd ? perUmAtEnd[endIdx] : perUm);
     }

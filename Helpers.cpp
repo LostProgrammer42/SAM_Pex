@@ -252,6 +252,9 @@ struct Tech {
     bool bruteCheckOn = true;   // --check=off: skip the brute-force double checks (they compare every shape with every other: too slow for a whole chip)
     bool parallelWidthAtEdge = true;   // PARALLEL_WIDTH_AT_EDGE (ON by default): side-by-side inter-layer runs take the width ratio at e = 0 (Interlayer.cpp)
     bool groundUncounted = true;   // GROUND_UNCOUNTED (ON by default): see GroundV3.cpp (only metal pex couples to shields the ground)
+    bool tipOn = false, groundNearOn = false;   // INTERLAYER_TIP, GROUND_NEAR: near misses on the next layer (Interlayer.cpp); need INTERLAYER_NEAR_FILE
+    string nearFile, nearPath;
+    bool groundLoneOn = false;     // GROUND_LONE ON: isolated ground corrected from the LONE rows of the ground file (GroundV3.cpp)
     double groundSection = 0;      // GROUND_SECTION <um> (0 = off, the default): see GroundV3.cpp (ground shielding per section of a long piece)
     bool groundMirror = false;  // GROUND_MIRROR ON (v3 only): metal past the die edge = mirror images of the die
     string crossingArmFile, crossingArmPath;  // INTERLAYER_ARM_FILE, resolved like INTERLAYER_FILE
@@ -264,6 +267,8 @@ struct Tech {
     bool longArmOn = false;      // INTERLAYER_LONGARM ON: crossings of wires longer than the crossing table's (Interlayer.cpp)
     bool longArmExtend = false;  // INTERLAYER_LONGARM_EXTEND ON: past the table's longest wire, extend in log(length); OFF (default, Dec 31): hold the longest row
     string longArmFile, longArmPath;   // INTERLAYER_LONGARM_FILE, resolved like INTERLAYER_FILE
+    bool stretchEndPlanesOn = false; // SAMELAYER_END_PLANES ON: metal below / above the tip also cuts the end extra (needs CAP_ENV)
+    bool samelayerFarOn = false; // SAMELAYER_FAR ON: openings between blocking wires and wires hidden behind others count less (needs CAP_ENV)
     bool stretchEndFacingOn = false; // SAMELAYER_END_FACING ON: metal of the net that goes on also counts when it faces the fingertip (needs SAMELAYER_END_ENV)
     bool stretchEndEnvOn = false;    // SAMELAYER_END_ENV ON: v2, the ends' surroundings (ENDINLINE / ENDFAR in the end table)
     bool stretchEndUsesLocalCapEnv = true;  // SAMELAYER_END_CAPENV LOCAL|NONE: with CAP_ENV ON, the ends use CAP_ENV's per-um value
@@ -409,6 +414,11 @@ inline bool loadCaptable(const string& path, Tech& tech) {
         tech.longArmPath = tech.longArmFile;
         size_t lastSlash = path.find_last_of("/\\");
         if (tech.longArmPath[0] != '/' && lastSlash != string::npos) tech.longArmPath = path.substr(0, lastSlash + 1) + tech.longArmPath;
+    }
+    if (!tech.nearFile.empty()) {
+        tech.nearPath = tech.nearFile;
+        size_t lastSlash = path.find_last_of("/\\");
+        if (tech.nearPath[0] != '/' && lastSlash != string::npos) tech.nearPath = path.substr(0, lastSlash + 1) + tech.nearPath;
     }
     if (!tech.thirdLayerFile.empty()) {
         tech.thirdLayerPath = tech.thirdLayerFile;
@@ -670,7 +680,12 @@ inline bool Tech::*onOffKeywordFlag(const string& keyword) {
         {"CAP_ENV", &Tech::capEnvOn},
         {"SAMELAYER_END_ENV", &Tech::stretchEndEnvOn},
         {"SAMELAYER_END_FACING", &Tech::stretchEndFacingOn},
+        {"SAMELAYER_FAR", &Tech::samelayerFarOn},
+        {"SAMELAYER_END_PLANES", &Tech::stretchEndPlanesOn},
         {"INTERLAYER_THIRD", &Tech::thirdLayerOn},
+        {"GROUND_LONE", &Tech::groundLoneOn},
+        {"INTERLAYER_TIP", &Tech::tipOn},
+        {"GROUND_NEAR", &Tech::groundNearOn},
         {"INTERLAYER_LONGARM", &Tech::longArmOn},
         {"INTERLAYER_LONGARM_EXTEND", &Tech::longArmExtend},
         {"SAMELAYER_END", &Tech::stretchEndsOn},
@@ -723,6 +738,8 @@ inline bool loadTech(const string& path, Tech& tech) {
             lineStream >> tech.fringeFactor;
         } else if (keyword == "INTERLAYER_LONGARM_FILE") {
             lineStream >> tech.longArmFile;
+        } else if (keyword == "INTERLAYER_NEAR_FILE") {
+            lineStream >> tech.nearFile;
         } else if (keyword == "INTERLAYER_THIRD_FILE") {
             lineStream >> tech.thirdLayerFile;
         } else if (keyword == "GROUND_SECTION") {   // GROUND_SECTION <um>: 0 = off

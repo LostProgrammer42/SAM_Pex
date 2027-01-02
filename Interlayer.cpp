@@ -933,6 +933,120 @@ static double longArmFactor(const InterlayerTables& tables, const vector<Layer>&
     return factor;
 }
 
+// ---------------------------------------------------------------- near misses on the next layer (INTERLAYER_TIP, GROUND_NEAR; Jan 1)
+// Two wires on adjacent layers that do not overlap in plan, lateral gap d.
+//   INTERLAYER_TIP: a wire whose tip points at the side of a wire on the next layer couples to it (the tables only know crossings and
+//   parallel runs).  Value: solved open pair (TIP rows), cut by the metal in the gap and around it (FIT, as Near_Miss_Study measured).
+//   GROUND_NEAR: part of the coupling of a near miss (tip or parallel run beside) comes out of the two wires' ground (SHARE rows).
+//   INTERLAYER_NEAR_FILE:  TIP <lower layer> UP|DOWN <d um> <fF>   the pointing wire is the upper (UP) / lower (DOWN) one
+//                          FIT <six coefficients>     SHARE SIDE|TIP <d um> <share>
+struct NearTables {
+    map<pair<int, int>, vector<pair<double, double>>> tip;   // (lower layer, 1 = pointing wire on top) -> (d, fF)
+    vector<double> fit;
+    vector<pair<double, double>> shareSide, shareTip;
+    bool tipOn = false, groundOn = false;
+};
+static NearTables nearTables;
+inline double unionAreaInside(const vector<Rect>& rects, const Rect& region);   // Pex_Test.cpp
+
+inline bool loadNearTables(const string& path, const vector<Layer>& layers, NearTables& t) {
+    ifstream in(path);
+    if (!in) { fprintf(stderr, "error: cannot open %s\n", path.c_str()); return false; }
+    string line; int lineNo = 0;
+    while (getline(in, line)) {
+        ++lineNo;
+        size_t hash = line.find('#'); if (hash != string::npos) line = line.substr(0, hash);
+        istringstream ls(line); string kw, name, which; double d, v;
+        if (!(ls >> kw)) continue;
+        bool ok = false;
+        if (kw == "TIP" && (ls >> name >> which >> d >> v) && (which == "UP" || which == "DOWN")) {
+            for (size_t i = 0; i < layers.size(); ++i) if (layers[i].name == name) { t.tip[{(int)i, which == "UP"}].push_back({d, v}); ok = true; }
+        } else if (kw == "FIT") { while (ls >> v) t.fit.push_back(v); ok = t.fit.size() == 6; }
+        else if (kw == "SHARE" && (ls >> which >> d >> v)) { (which == "TIP" ? t.shareTip : t.shareSide).push_back({d, v}); ok = which == "TIP" || which == "SIDE"; }
+        if (!ok) { fprintf(stderr, "error: %s line %d: not understood\n", path.c_str(), lineNo); return false; }
+    }
+    return true;
+}
+static double nearRow(const vector<pair<double, double>>& rows, double d, bool logs) {   // in log(d), held past both ends
+    if (rows.empty()) return 0;
+    if (d <= rows.front().first) return rows.front().second;
+    for (size_t i = 0; i + 1 < rows.size(); ++i)
+        if (d <= rows[i + 1].first) {
+            double f = log(d / rows[i].first) / log(rows[i + 1].first / rows[i].first);
+            return logs ? exp((1 - f) * log(rows[i].second) + f * log(rows[i + 1].second)) : (1 - f) * rows[i].second + f * rows[i + 1].second;
+        }
+    return rows.back().second;
+}
+// coupling of a tip: lower / upper run in different directions and do not overlap in plan
+static double tipCoupling(const vector<Layer>& layers, const vector<Shape>& shapes, const ShapeFinder& findNearby, const Shape& lower, const Shape& upper,
+                          double overlapX, double overlapY, double minWidthLower, double minWidthUpper, PairGeometry* geomOut) {
+    bool alongX = overlapX <= GEOM_EPS;                       // the gap is along x
+    double d = alongX ? -overlapX : -overlapY, across = alongX ? overlapY : overlapX;
+    if (d < 0) d = 0;
+    if (across <= GEOM_EPS) return 0;
+    const Shape& pointer = (lower.direction == 'H') == alongX ? lower : upper; const Shape& target = &pointer == &lower ? upper : lower;
+    double pointerMinWidth = &pointer == &lower ? minWidthLower : minWidthUpper;
+    auto rows = nearTables.tip.find({lower.layer, &pointer == &upper});
+    if (rows == nearTables.tip.end() || d > rows->second.back().first) return 0;
+    const Rect& p = pointer.box; const Rect& q = target.box;
+    bool high = alongX ? q.xMin >= p.xMax - GEOM_EPS : q.yMin >= p.yMax - GEOM_EPS;      // the target lies on the + side
+    double tip = alongX ? (high ? p.xMax : p.xMin) : (high ? p.yMax : p.yMin), edge = alongX ? (high ? q.xMin : q.xMax) : (high ? q.yMin : q.yMax);
+    double wLow = alongX ? p.yMin : p.xMin, wHigh = alongX ? p.yMax : p.xMax;
+    // the pointing net's own metal goes on past the tip: not a tip
+    double a = high ? tip : tip - 0.05, b = high ? tip + 0.05 : tip;
+    Rect beyond = alongX ? Rect{a, wLow, b, wHigh} : Rect{wLow, a, wHigh, b};
+    bool goesOn = false;
+    findNearby(pointer.layer, beyond, [&](int id) {
+        const Shape& s = shapes[id];
+        if (s.net != pointer.net || s.id == pointer.id) return;
+        double ox = min(s.box.xMax, beyond.xMax) - max(s.box.xMin, beyond.xMin), oy = min(s.box.yMax, beyond.yMax) - max(s.box.yMin, beyond.yMin);
+        if ((alongX ? ox : oy) > 0.01 && (alongX ? oy : ox) > 0.5 * (wHigh - wLow)) goesOn = true;
+    });
+    if (goesOn) return 0;
+    double lo = min(tip, edge), hi = max(tip, edge), pl = alongX ? p.yMin : p.xMin, ph = alongX ? p.yMax : p.xMax;
+    double half = max(d, 0.3) + 0.5, tl = alongX ? q.yMin : q.xMin, th = alongX ? q.yMax : q.xMax;
+    double targetShare = max(0.0, min(th, ph + half) - max(tl, pl - half)) / (ph - pl + 2 * half);
+    double value = nearRow(rows->second, d, true) * sqrt(wireWidth(pointer) / pointerMinWidth) * min(1.0, pointer.lineLength()) * targetShare;
+    Rect gap = alongX ? Rect{lo, pl - 0.25, hi, ph + 0.25} : Rect{pl - 0.25, lo, ph + 0.25, hi};
+    Rect around = alongX ? Rect{lo - 1, pl - 2, hi + 1, ph + 2} : Rect{pl - 2, lo - 1, ph + 2, hi + 1};
+    auto area = [](const Rect& r) { return max(0.0, r.xMax - r.xMin) * max(0.0, r.yMax - r.yMin); };
+    // cheap first look: metal in the gap alone often kills it (small query); what is left below 0.002 fF is dropped
+    const double smallest = 2e-3;
+    if (value < smallest) return 0;
+    if (nearTables.fit.size() == 6 && area(gap) > 1e-6) {
+        double g = 0, ld = log(max(d, 0.15) / 0.15);
+        for (int layer : {lower.layer, upper.layer}) {
+            vector<Rect> rects;
+            findNearby(layer, gap, [&](int id) { if (id != lower.id && id != upper.id) rects.push_back(shapes[id].box); });
+            if (!rects.empty()) g = max(g, unionAreaInside(rects, gap) / area(gap));
+        }
+        if (value * exp(min(0.0, sqrt(g) * (nearTables.fit[0] + nearTables.fit[1] * ld))) < smallest) return 0;
+    }
+    double gapPair = 0, gapOuter = 0, ringPair = 0, ringOuter = 0; int outerCount = 0;
+    for (int layer = max(0, lower.layer - 1); layer <= min((int)layers.size() - 1, upper.layer + 1); ++layer) {
+        vector<Rect> rects;
+        findNearby(layer, around, [&](int id) { if (id != lower.id && id != upper.id) rects.push_back(shapes[id].box); });
+        double inGap = area(gap) > 1e-6 ? unionAreaInside(rects, gap) : 0, all = unionAreaInside(rects, around);
+        double g = area(gap) > 1e-6 ? inGap / area(gap) : 0, ring = (all - inGap) / max(1e-6, area(around) - area(gap));
+        if (layer == lower.layer || layer == upper.layer) { gapPair = max(gapPair, g); ringPair += ring / 2; }
+        else { gapOuter = max(gapOuter, g); ringOuter += ring; ++outerCount; }
+    }
+    if (outerCount) ringOuter /= outerCount;
+    if (nearTables.fit.size() == 6) {
+        double ld = log(max(d, 0.15) / 0.15), g = sqrt(gapPair); const auto& c = nearTables.fit;
+        value *= exp(min(0.0, c[0] * g + c[1] * g * ld + c[2] * ringPair + c[3] * ringPair * ld + c[4] * ringOuter + c[5] * sqrt(gapOuter)));
+    }
+    if (value < smallest) return 0;
+    if (geomOut) {
+        double mid = 1e-3;   // at least 2 nm wide, so that the RC network finds the spot
+        geomOut->slabXMin = alongX ? lo - mid : max(p.xMin, q.xMin); geomOut->slabXMax = alongX ? hi + mid : min(p.xMax, q.xMax);
+        geomOut->slabYMin = alongX ? max(p.yMin, q.yMin) : lo - mid; geomOut->slabYMax = alongX ? min(p.yMax, q.yMax) : hi + mid;
+        geomOut->slabZMin = layers[lower.layer].zBottom + layers[lower.layer].thickness; geomOut->slabZMax = layers[upper.layer].zBottom;
+        geomOut->gap = geomOut->slabZMax - geomOut->slabZMin; geomOut->runLengthOrArea = across; geomOut->facingAxis = 'z'; geomOut->interlayerKind = 'X';
+    }
+    return value;
+}
+
 struct InterlayerStats { long crossings = 0, parallelRuns = 0, oldFormula = 0; };
 static InterlayerStats interlayerStats;
 
@@ -951,7 +1065,8 @@ inline double interlayerCoupling(const InterlayerTables& tables, const vector<La
     if (lower.direction != upper.direction) {                                   // crossing
         auto found = tables.crossing.find(layerPair);
         if (found == tables.crossing.end()) return -1;
-        if (overlapX <= GEOM_EPS || overlapY <= GEOM_EPS) return 0;
+        if (overlapX <= GEOM_EPS || overlapY <= GEOM_EPS)
+            return nearTables.tipOn ? tipCoupling(layers, shapes, findNearby, lower, upper, overlapX, overlapY, found->second.sidePhi[0].minWidth, found->second.sidePhi[1].minWidth, geomOut) : 0;
         const CrossingTable& crossTable = found->second;
         // A's sides at B's centreline, B's sides at A's centreline
         double posOnA = lower.direction == 'H' ? 0.5 * (upper.box.xMin + upper.box.xMax) : 0.5 * (upper.box.yMin + upper.box.yMax);

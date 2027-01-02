@@ -21,7 +21,47 @@ struct GroundLayerModel {
     double shieldCoefs[14] = {0};
     bool sqrtFeatures = false;   // FEATURES SQRT (Dec 28): sqrt of the coverages in place of the coverages, coverages in
                                  // place of their squares (S falls steeply at low coverage on the real Sky130 stack)
+    map<double, vector<pair<double, double>>> loneWires;   // LONE <width> <length> <fF> rows (Jan 1): width -> (length, lone-wire ground)
 };
+
+// GROUND_LONE (Jan 1; 0 / OFF = the default): the isolated value corrected from solved lone wires (LONE rows of the ground file)
+static bool groundLoneOn = false;
+
+// a solved lone wire's ground at length L: linear in log-log between the rows, past the longest with the last rows' per-um value
+static double loneAtLength(const vector<pair<double, double>>& rows, double length) {
+    size_t n = rows.size();
+    if (n == 1 || length <= rows.front().first) return -1;      // shorter than solved: the caller holds the ratio
+    if (length >= rows.back().first) return rows[n - 1].second + (length - rows[n - 1].first) * (rows[n - 1].second - rows[n - 2].second) / (rows[n - 1].first - rows[n - 2].first);
+    for (size_t i = 0; i + 1 < n; ++i)
+        if (length <= rows[i + 1].first) {
+            double t = log(length / rows[i].first) / log(rows[i + 1].first / rows[i].first);
+            return exp((1 - t) * log(rows[i].second) + t * log(rows[i + 1].second));
+        }
+    return -1;
+}
+// solved / formula for a piece, taken at the w x L rectangle with the piece's area and outline, in two parts: the width part
+// (against the narrowest solved wire of that length) always applies; the length part only as far as the piece is open.  A long lone
+// wire has less ground per um because its field spreads out far; fsv shows no such drop once other metal takes that field (S small).
+static double loneRatio(const GroundLayerModel& m, double area, double outline, double shield) {
+    if (!groundLoneOn || m.loneWires.empty() || area <= 0) return 1.0;
+    double half = outline / 2, disc = max(0.0, half * half - 4 * area), length = (half + sqrt(disc)) / 2, width = area / length;
+    auto ratioAt = [&](double w, const vector<pair<double, double>>& rows) {
+        double L = max(length, rows.front().first * (1 + 1e-9));
+        return loneAtLength(rows, L) / (m.coefArea * w * L + m.coefOutline * 2 * (w + L) + m.coefCorner * 4);
+    };
+    double narrow = ratioAt(m.loneWires.begin()->first, m.loneWires.begin()->second), total;
+    auto hi = m.loneWires.lower_bound(width);
+    if (hi == m.loneWires.begin()) total = narrow;
+    else {
+        auto lo = prev(hi);
+        if (hi == m.loneWires.end()) total = ratioAt(lo->first, lo->second);
+        else {
+            double t = log(width / lo->first) / log(hi->first / lo->first);
+            total = (1 - t) * ratioAt(lo->first, lo->second) + t * ratioAt(hi->first, hi->second);
+        }
+    }
+    return total / narrow * (1 + (narrow - 1) * shield * shield);
+}
 
 struct GroundTables {
     vector<GroundLayerModel> byLayer;
@@ -53,12 +93,16 @@ inline bool loadGroundModel(const string& path, const vector<Layer>& layers, Gro
         } else if (!current) { return fail("'" + keyword + "' outside a GROUNDV3 block");
         } else if (keyword == "END") {
             if (current->heightAboveSubstrate <= 0 || current->minSpacing <= 0 || !haveCoefs) return fail("GROUNDV3 needs H, MINSP and COEF");
+            for (auto& entry : current->loneWires) { sort(entry.second.begin(), entry.second.end()); if (entry.second.size() < 2) return fail("each LONE width needs at least two lengths"); }
             current->loaded = true; current = nullptr; ++blockCount;
         } else if (keyword == "H") { lineStream >> current->heightAboveSubstrate;
         } else if (keyword == "MINSP") { lineStream >> current->minSpacing;
         } else if (keyword == "CA") { lineStream >> current->coefArea;
         } else if (keyword == "CS") { lineStream >> current->coefOutline;
         } else if (keyword == "CC") { lineStream >> current->coefCorner;
+        } else if (keyword == "LONE") {
+            double w, L, c; if (!(lineStream >> w >> L >> c) || w <= 0 || L <= 0 || c <= 0) return fail("expected: LONE <width> <length> <fF>");
+            current->loneWires[w].push_back({L, c});
         } else if (keyword == "CAPCOV") { lineStream >> current->coverageCap;
         } else if (keyword == "GAPMIN") { lineStream >> current->gapMin;
         } else if (keyword == "GAPMAX") { lineStream >> current->gapMax;
@@ -232,6 +276,11 @@ static bool groundOnlyCounted = false;
 // shield the whole piece (caravel wb_clk_i, 1,305 um: S 0.43 for the whole piece, ~0.70 for 30 um parts of it).
 static double groundSectionSize = 0;
 
+// per shape: its ground piece, and per piece its ground and shielding factor (GROUND_NEAR, Jan 1); filled by the collectStats run
+static vector<int> groundPieceOfShape;
+struct GroundPiece { int net; double ff, shield; };
+static vector<GroundPiece> groundPieces;
+
 inline vector<double> computeGround(const GroundTables& tables, const vector<Layer>& layers, const vector<Shape>& shapes,
                                       const ShapeFinder& findNearby, const Rect& die, bool mirror, int netCount, bool collectStats) {
     vector<double> groundOfNet(netCount, 0.0);
@@ -362,8 +411,14 @@ inline vector<double> computeGround(const GroundTables& tables, const vector<Lay
                     }
                 if (weightSum > 0) { shield = shieldSum / weightSum; pieceFF = isolatedFF * shield; }
             }
+            { double ratio = loneRatio(model, feats.area, feats.outline, shield); isolatedFF *= ratio; pieceFF *= ratio; }
             int net = shapes[memberIds[0]].net;
             if (net >= 0 && net < netCount) groundOfNet[net] += pieceFF;
+            if (collectStats) {
+                if (groundPieceOfShape.size() != shapes.size()) { groundPieceOfShape.assign(shapes.size(), -1); groundPieces.clear(); }
+                for (int shapeId : memberIds) groundPieceOfShape[shapeId] = (int)groundPieces.size();
+                groundPieces.push_back({net, pieceFF, shield});
+            }
             if (collectStats) { ++groundStats.pieceCount; groundStats.totalFF += pieceFF; groundStats.isolatedFF += isolatedFF; }
             if (debugEnv && collectStats)
                 fprintf(stderr, "G3DBG net %d layer %s shapes %zu area %.5f outline %.5f corners %d rs %.4f rb %.4f ra %.4f "
